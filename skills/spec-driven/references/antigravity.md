@@ -14,7 +14,7 @@ Execute focused specification work, 1–2 file implementations, config updates, 
 | 1–2 coupled or sequential tasks (`tasks.md`) | Primary Agent directly (or `invoke_subagent(TypeName="self")` if noisy) | Active model / `inherit` | `inherit` |
 | 2 parallel disjoint tasks (`tasks.md`) | Concurrent `invoke_subagent(TypeName="self")` calls in one turn | `inherit` (default) | `share` |
 | 3+ disjoint tasks or staged fan-out/fan-in | `run_workflow` (`phase`, `parallel`, `pipeline`, `agent`) | `inherit` (default; omit `model`) | `share` (authors), `inherit` (readers) |
-| Multi-module peer collaboration (`/teamwork`) | Native `swarm` (`swarm`, `post_message`, `read_board`, `swarm_wait`) | Omit `model` (inherits coordinator) | `share` (authors), `inherit` (`@verifier`) |
+| Explicit `/swarm` peer session (user-invoked only) | Native `swarm` (`swarm_pane` + `swarm`, `post_message`, `read_board`, `swarm_wait`) | Omit `model` (inherits coordinator) | `share` (authors), `inherit` (`@verifier`) |
 
 ## Partitioning `tasks.md` for parallel workspaces
 
@@ -59,11 +59,11 @@ for r in results:
     log(r)
 ```
 
-### Native `swarm` pattern (`/teamwork`)
+### Native `swarm` pattern (`/swarm` — explicit user invocation only)
 
-Reserve `swarm` for large multi-component specs that benefit from live peer coordination and dedicated `@verifier` review loops on a shared message board:
+Never start `swarm` autonomously (use `run_workflow` unless the user invoked `/swarm`; `/teamwork` is a separate command). When coordinating an active `/swarm` session on a multi-component spec:
 
-1. Spawn one named author per disjoint `Files:` slice with `workspace:"share"` (leaving `model` unset per the `swarm` contract) and one `@verifier` on `workspace:"inherit"` per 2–4 authors.
+1. Load the built-in `swarm_pane` skill before briefing workers so the `/swarm board` Overview renders, then spawn one named author per disjoint `Files:` slice with `workspace:"share"` (leaving `model` unset per the `swarm` contract) and one `@verifier` on `workspace:"inherit"` per 2–4 authors.
 2. State exact owned `Files:`, off-limits paths, target `AC-NNN-M` criteria, and required test output in each worker's public `brief`.
 3. Reference prior board reports by sequence number (`@verifier check #4 against AC-010-1 and AC-010-2`)—never copy-paste worker outputs across messages.
 4. Park the coordinator with `swarm_wait{since: LAST}` (zero-cost board sleep; do **not** arm `schedule` timers to poll the board). Land verified `share` branches into the primary working copy before calling `swarm{action:"kill"}`.
