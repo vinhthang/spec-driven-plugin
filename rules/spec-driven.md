@@ -1,8 +1,13 @@
+---
+trigger: model_decision
+description: "Apply whenever authoring, reviewing, updating, or triaging feature specifications in docs/specs/ (spec.md, decisions.md, design.md, tasks.md, verification.md, INDEX.md) or working in repositories governed by docs/specs/."
+---
+
 # Spec-Driven Development Governance
 
 <rule name="spec-driven">
 <description>
-Always-on routing and core invariants for feature specifications in docs/specs/. Defers detailed templates, gate tables, and lifecycle procedures to the spec-driven skill.
+On-demand routing and core invariants for feature specifications in docs/specs/. Defers detailed templates, gate tables, and lifecycle procedures to the spec-driven skill.
 </description>
 
 <constraints>
