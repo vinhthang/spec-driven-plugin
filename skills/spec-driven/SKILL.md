@@ -48,7 +48,7 @@ Write `spec.md` and `decisions.md` first.
 
 ### 2. Gate 1: normative review
 
-Complete the Gate 1 table in `decisions.md` with concrete evidence, replacing `UNCHECKED` with `PASS` or `FAIL` (when `python3` is available, run `python3 <skill-dir>/scripts/validate_specs.py docs/specs/<feature-id> --stage gate1`). Fix any `FAIL` or `UNCHECKED` check before writing or updating `design.md`, `tasks.md`, or `verification.md`.
+Complete the Gate 1 table in `decisions.md` with concrete evidence, replacing `UNCHECKED` with `PASS` or `FAIL` (when `python3` is available, run `python3 <skill-dir>/scripts/validate_specs.py docs/specs/<feature-id> --stage gate1`; pass `[target]` positionally—do not pass `--repo` or `--root`, and do not invoke the retired `spec-standard/scripts/spec_checker.py`). Fix any `FAIL` or `UNCHECKED` check before writing or updating `design.md`, `tasks.md`, or `verification.md`.
 
 Owner-deferred `[PROVISIONAL]` items pass Gate 1's criteria and open-decision checks (`PASS`) only when settled criteria are observable and deferred AC IDs are explicitly reserved and scoped; this permits design derivation, not coding of deferred behavior.
 
