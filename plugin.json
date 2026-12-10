@@ -1,6 +1,7 @@
 {
   "name": "spec-driven-plugin",
   "version": "3.2.0",
+  "logo": "assets/logo.svg",
   "description": "Code-grounded five-document specification skill and governance plugin for Google Antigravity and Codex",
   "author": {
     "name": "Sam Hoang",
