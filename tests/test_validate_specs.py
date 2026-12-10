@@ -35,8 +35,10 @@ from validate_specs import (  # noqa: E402
     LINK_RE,
     PROVISIONAL_AC_RE,
     PROVISIONAL_REQ_RE,
+    VALID_STATUSES,
     VERIF_AC_HEADING_RE,
     _expand_id_cell,
+    extract_heading_slugs,
     heading_slug,
     main,
     strip_fenced_code_blocks,
@@ -705,7 +707,7 @@ def test_unique_adr_and_boundary_table_shapes(tmp_path: Path) -> None:
     assert res_missing_idx["valid"] is False
     assert any("INDEX.md" in e for e in res_missing_idx["errors"])
 
-    # Exact 2-column Gate 1 rows pass (len(row) == 2 with all 6 rows)
+    # 2-column Gate 1 rows fail because concrete evidence column is required
     ws_g1_2col = tmp_path / "g1_2col"
     files_2col = _make_package_files()
     pkg = "docs/specs/2026-11-18-sample-feature"
@@ -725,7 +727,9 @@ def test_unique_adr_and_boundary_table_shapes(tmp_path: Path) -> None:
         "| IDs | PASS |\n"
     )
     _write_tree(ws_g1_2col, files_2col)
-    assert validate_workspace(ws_g1_2col)["valid"] is True
+    res_g1_2col = validate_workspace(ws_g1_2col)
+    assert res_g1_2col["valid"] is False
+    assert any("Gate 1" in e for e in res_g1_2col["errors"]), res_g1_2col["errors"]
 
     # 1-column Gate 2 row reports invalid status cleanly with '?' AC fallback
     ws_g2_1col = tmp_path / "g2_1col"
@@ -1238,9 +1242,10 @@ def test_round2_utf8_planned_checks_results_dotpkg_gfm_pipes_and_git_root(tmp_pa
         "Governing specification: [spec.md](./spec.md)\n\n"
         "## Architectural rationale\n\n- Governs: REQ-001\n\n"
         "## Gate 1: normative review\n\n"
-        "| Check | Status\n"
-        "| --- | ---\n"
-        "| 1 | PASS\n| 2 | PASS\n| 3 | PASS\n| 4 | PASS\n| 5 | PASS\n| 6 | PASS\n"
+        "| Check | Status | Evidence\n"
+        "| --- | --- | ---\n"
+        "| 1 | PASS | Verified a.py\n| 2 | PASS | Scoped REQ-001\n| 3 | PASS | Observable ACs\n"
+        "| 4 | PASS | Assumptions noted\n| 5 | PASS | Stdlib rationale\n| 6 | PASS | Synced INDEX.md\n"
     )
     _write_tree(ws_pipe, files_pipe)
     assert validate_workspace(ws_pipe)["valid"] is True
@@ -1893,15 +1898,44 @@ def test_skill_md_and_antigravity_reference_links_resolve() -> None:
     assert skill_md.is_file()
     assert antigravity_md.is_file()
 
-    skill_text = strip_inline_code(strip_fenced_code_blocks(skill_md.read_text(encoding="utf-8")), "code")
-    targets = [m.group(2).strip("<>") for m in LINK_RE.finditer(skill_text)]
-    assert "references/antigravity.md" in targets
-    for target in targets:
-        if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", target):
-            continue
-        rel_part = target.partition("#")[0]
-        dest = (skill_md.parent / rel_part).resolve()
-        assert dest.exists(), f"Broken SKILL.md link target: {target}"
+    doc_paths = [
+        PLUGIN_ROOT / "README.md",
+        PLUGIN_ROOT / "c4-spec-driven.md",
+        PLUGIN_ROOT / "rules" / "spec-driven.md",
+        skill_md,
+        *sorted((PLUGIN_ROOT / "skills" / "spec-driven" / "references").glob("*.md")),
+    ]
+    slug_cache: dict[Path, set[str]] = {}
+    skill_targets: list[str] = []
+
+    for doc_path in doc_paths:
+        assert doc_path.is_file(), f"Missing plugin doc: {doc_path}"
+        cleaned = strip_inline_code(
+            strip_fenced_code_blocks(doc_path.read_text(encoding="utf-8")),
+            "code",
+        )
+        for m in LINK_RE.finditer(cleaned):
+            target = m.group(2).strip("<>")
+            if doc_path == skill_md:
+                skill_targets.append(target)
+            if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", target):
+                continue
+            rel_part, _, anchor = target.partition("#")
+            if rel_part.startswith("/"):
+                dest = (PLUGIN_ROOT / rel_part.lstrip("/")).resolve()
+            elif rel_part:
+                dest = (doc_path.parent / rel_part).resolve()
+            else:
+                dest = doc_path.resolve()
+            assert dest.exists(), f"Broken link target '{target}' in {doc_path.relative_to(PLUGIN_ROOT)}"
+            if anchor and dest.suffix.lower() == ".md":
+                if dest not in slug_cache:
+                    slug_cache[dest] = extract_heading_slugs(dest.read_text(encoding="utf-8"))
+                assert anchor in slug_cache[dest], (
+                    f"Broken heading anchor '#{anchor}' in '{target}' from {doc_path.relative_to(PLUGIN_ROOT)}"
+                )
+
+    assert "references/antigravity.md" in skill_targets
 
 
 def test_provisional_req_backtick_parity() -> None:
@@ -2399,6 +2433,216 @@ def test_round3_explicit_files_none_vs_blank(tmp_path: Path) -> None:
     res_blank = validate_workspace(ws_blank)
     assert res_blank["valid"] is False
     assert any("Task 2: Second" in e and "missing required '- Files:' write-set" in e for e in res_blank["errors"]), res_blank["errors"]
+
+
+def test_gate1_and_gate2_require_concrete_evidence_and_traceability_cells(tmp_path: Path) -> None:
+    pkg = "docs/specs/2026-11-18-sample-feature"
+
+    # Gate 1 PASS with blank or placeholder evidence must fail in gate1 and full stages
+    for bad_ev in ("", "-", "—", "N/A", "None"):
+        ws = tmp_path / f"g1_empty_{bad_ev or 'blank'}"
+        files = _make_package_files(status="Planning", first_entered="Never", include_derived=False)
+        files[f"{pkg}/decisions.md"] = files[f"{pkg}/decisions.md"].replace(
+            "| Codebase grounding | PASS | Inspected `src/app.py`. |",
+            f"| Codebase grounding | PASS | {bad_ev} |",
+        )
+        _write_tree(ws, files)
+        for stg in ("gate1", "full"):
+            target = ws / pkg if stg == "gate1" else ws / pkg
+            res = validate_workspace(target, stage=stg)
+            assert res["valid"] is False, f"{bad_ev!r} should fail Gate 1 in {stg}"
+            assert any("Gate 1" in e and "evidence" in e for e in res["errors"]), res["errors"]
+
+    # Workspace-wide Planning package allows UNCHECKED with empty evidence cell
+    ws_plan = tmp_path / "g1_g2_workspace_planning"
+    plan_files = _make_package_files(
+        status="Planning",
+        first_entered="Never",
+        gate1_status="UNCHECKED",
+        gate2_status="UNCHECKED",
+        gate2_extra_status="UNCHECKED",
+        task_checked=False,
+        execution_ref="Not run.",
+        execution_evidence="No checks have been executed.",
+    )
+    plan_files[f"{pkg}/decisions.md"] = plan_files[f"{pkg}/decisions.md"].replace(
+        "| Codebase grounding | UNCHECKED | Inspected `src/app.py`. |",
+        "| Codebase grounding | UNCHECKED | |",
+    )
+    plan_files[f"{pkg}/tasks.md"] = plan_files[f"{pkg}/tasks.md"].replace(
+        "| REQ-001 | AC-001-1 | [Rationale](./decisions.md#architectural-rationale) |",
+        "| REQ-001 | AC-001-1 | |",
+    )
+    _write_tree(ws_plan, plan_files)
+    res_plan = validate_workspace(ws_plan)
+    assert res_plan["valid"] is True, res_plan["errors"]
+
+    # Gate 2 3-column table fails column count check
+    ws_g2_3col = tmp_path / "g2_3col"
+    files_3col = _make_package_files()
+    files_3col[f"{pkg}/tasks.md"] = (
+        "# Tasks: Sample feature\n\n"
+        "Sources: [spec.md](./spec.md), [design.md](./design.md)\n\n"
+        "## Task 1: Implement validation\n\n"
+        "- [x] Complete.\n"
+        "- Covers: REQ-001 / AC-001-1, AC-001-2\n"
+        "- Files: `src/app.py`\n"
+        "- Dependencies: None\n\n"
+        "## Gate 2: traceability and readiness\n\n"
+        "| Requirement | AC | Status / reason |\n"
+        "| --- | --- | --- |\n"
+        "| REQ-001 | AC-001-1 | PASS |\n"
+        "| REQ-001 | AC-001-2 | PASS |\n\n"
+        "- Backward scope check: PASS\n"
+        "- Reference and catalog consistency: PASS\n"
+    )
+    _write_tree(ws_g2_3col, files_3col)
+    res_3col = validate_workspace(ws_g2_3col)
+    assert res_3col["valid"] is False
+    assert any("expected 7 columns" in e for e in res_3col["errors"]), res_3col["errors"]
+
+    # Gate 2 7-column PASS row with blank/placeholder traceability cell fails naming column
+    col_checks = [
+        ("ADR or rationale", "[Rationale](./decisions.md#architectural-rationale)"),
+        ("Design", "[Interfaces](./design.md#interfaces-and-flow)"),
+        ("Task", "[Task 1](#task-1-implement-validation)"),
+        ("Planned verification", "[AC-001-1](./verification.md#ac-001-1-req-001)"),
+    ]
+    for col_name, orig_val in col_checks:
+        for bad_cell in ("", "-", "—", "N/A", "None"):
+            ws_cell = tmp_path / f"g2_{col_name.replace(' ', '_')}_{bad_cell or 'blank'}"
+            files_cell = _make_package_files()
+            files_cell[f"{pkg}/tasks.md"] = files_cell[f"{pkg}/tasks.md"].replace(
+                orig_val,
+                bad_cell,
+                1,
+            )
+            _write_tree(ws_cell, files_cell)
+            res_cell = validate_workspace(ws_cell)
+            assert res_cell["valid"] is False, f"{col_name}={bad_cell!r} should fail Gate 2"
+            assert any(col_name in e for e in res_cell["errors"]), res_cell["errors"]
+
+
+def test_opt_in_check_paths_flag(tmp_path: Path) -> None:
+    pkg = "docs/specs/2026-11-18-sample-feature"
+    files = _make_package_files()
+    files[f"{pkg}/tasks.md"] = files[f"{pkg}/tasks.md"].replace(
+        "- Dependencies: None",
+        "- Files: `src/app.py`, `tests/test_app.py`\n- Dependencies: None",
+    )
+    _write_tree(tmp_path, files)
+
+    # Default check_paths=False ignores missing disk files
+    assert validate_workspace(tmp_path)["valid"] is True
+
+    # Opt-in check_paths=True and CLI --check-paths reject missing cited paths
+    res_missing = validate_workspace(tmp_path, check_paths=True)
+    assert res_missing["valid"] is False
+    assert any("cited path 'src/app.py' does not exist" in e for e in res_missing["errors"]), res_missing["errors"]
+    assert main([str(tmp_path), "--check-paths"]) == 1
+
+    # Creating cited files makes check_paths=True and CLI pass
+    _write_tree(
+        tmp_path,
+        {
+            "src/app.py": "def run(count: int) -> bool:\n    return count >= 0\n",
+            "tests/test_app.py": "def test_ok():\n    assert True\n",
+        },
+    )
+    res_ok = validate_workspace(tmp_path, check_paths=True)
+    assert res_ok["valid"] is True, res_ok["errors"]
+    assert main([str(tmp_path), "--check-paths"]) == 0
+
+    # Glob matching in tasks.md - Files:
+    ws_glob = tmp_path / "glob_ws"
+    glob_files = _make_package_files()
+    glob_files[f"{pkg}/tasks.md"] = glob_files[f"{pkg}/tasks.md"].replace(
+        "- Dependencies: None",
+        "- Files: `src/*.py`\n- Dependencies: None",
+    )
+    glob_files[f"{pkg}/design.md"] = glob_files[f"{pkg}/design.md"].replace(
+        "`src/app.py::run`",
+        "None",
+    )
+    _write_tree(ws_glob, glob_files)
+    res_glob_empty = validate_workspace(ws_glob, check_paths=True)
+    assert res_glob_empty["valid"] is False
+    assert any("matched no existing files" in e for e in res_glob_empty["errors"]), res_glob_empty["errors"]
+
+    _write_tree(ws_glob, {"src/app.py": "x = 1\n"})
+    res_glob_hit = validate_workspace(ws_glob, check_paths=True)
+    assert res_glob_hit["valid"] is True, res_glob_hit["errors"]
+
+    # Files: None/N/A ignored; escaping path rejected
+    ws_esc = tmp_path / "escape_files_ws"
+    esc_files = _make_package_files()
+    esc_files[f"{pkg}/design.md"] = esc_files[f"{pkg}/design.md"].replace("`src/app.py::run`", "N/A")
+    esc_files[f"{pkg}/tasks.md"] = esc_files[f"{pkg}/tasks.md"].replace(
+        "- Dependencies: None",
+        "- Files: None, `../../../../etc/passwd`\n- Dependencies: None",
+    )
+    _write_tree(ws_esc, esc_files)
+    res_esc = validate_workspace(ws_esc, check_paths=True)
+    assert res_esc["valid"] is False
+    assert any("escapes workspace root" in e for e in res_esc["errors"]), res_esc["errors"]
+
+
+def test_c4_spec_driven_template_and_contract_parity(tmp_path: Path) -> None:
+    c4_text = (PLUGIN_ROOT / "c4-spec-driven.md").read_text(encoding="utf-8")
+    templates_text = (
+        PLUGIN_ROOT / "skills" / "spec-driven" / "references" / "templates.md"
+    ).read_text(encoding="utf-8")
+
+    # Every lifecycle status appears in c4-spec-driven.md
+    for st in VALID_STATUSES:
+        assert st in c4_text, f"Status '{st}' missing from c4-spec-driven.md"
+
+    # Gate 1 check names match templates.md verbatim
+    def _gate1_names(md_text: str) -> list[str]:
+        m = re.search(r"## Gate 1: normative review\n\n(\|.*?\n)\n```", md_text, re.DOTALL)
+        assert m is not None
+        rows = [
+            [c.strip() for c in line.strip("| ").split("|")]
+            for line in m.group(1).splitlines()
+            if line.strip().startswith("|")
+        ]
+        return [r[0] for r in rows[2:]]
+
+    assert _gate1_names(c4_text) == _gate1_names(templates_text)
+
+    # Extract all 6 template blocks from c4-spec-driven.md and validate them
+    blocks = re.findall(
+        r"^### `([^`]+)`[^\n]*\n\n(`{3,4})markdown\n(.*?)\n\2",
+        c4_text,
+        re.MULTILINE | re.DOTALL,
+    )
+    assert len(blocks) == 6
+    feat_id = "2026-11-18-feature-slug"
+    extracted: dict[str, str] = {}
+    for name, _, body in blocks:
+        rel = "docs/specs/INDEX.md" if name == "docs/specs/INDEX.md" else f"docs/specs/{feat_id}/{name}"
+        extracted[rel] = body + "\n"
+
+    # Remove optional ADR-001 block (INDEX.md has ADR IDs = None) and pass Gates 1 & 2
+    dec_rel = f"docs/specs/{feat_id}/decisions.md"
+    extracted[dec_rel] = re.sub(
+        r"## ADR-001:.*?(?=## Gate 1:)",
+        "",
+        extracted[dec_rel],
+        flags=re.DOTALL,
+    ).replace("| UNCHECKED | |", "| PASS | Grounded in repo. |")
+
+    tasks_rel = f"docs/specs/{feat_id}/tasks.md"
+    extracted[tasks_rel] = (
+        extracted[tasks_rel]
+        .replace("| UNCHECKED |", "| PASS |")
+        .replace(": UNCHECKED", ": PASS")
+    )
+
+    _write_tree(tmp_path, extracted)
+    res = validate_workspace(tmp_path)
+    assert res["valid"] is True, res["errors"]
+
 
 
 

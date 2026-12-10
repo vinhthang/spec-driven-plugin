@@ -10,17 +10,21 @@ Turn user intent and repository evidence into an implementable, verifiable speci
 ## Start with the requested work
 
 - **New specification:** Read [templates.md](references/templates.md) (and [example.md](references/example.md) to calibrate brevity), then follow `## Ground the package` and `## Author and validate`.
-- **Change, delta, defect, or status update:** Read [lifecycle.md](references/lifecycle.md) first to choose the revision route from testing history—not just today's status—and read [templates.md](references/templates.md) when adding delta or verification sections.
+- **Change, delta, defect, or status update:** Read [lifecycle.md](references/lifecycle.md) first to choose the revision route from testing history—not just today's status—and read [templates.md](references/templates.md) when adding delta or verification sections. **Case 1 implementation bugfixes** on spec-governed code update the existing package's `tasks.md` and `verification.md` **in place (zero new files)**; only **Case 3 contract changes (`REQ`/`AC`)** on already-tested packages open a 5-file delta package.
 - **Specification review:** Follow `## Review an existing package`, consulting [lifecycle.md](references/lifecycle.md) and [templates.md](references/templates.md) to check lifecycle and gate compliance.
 - **Antigravity 2.0 multi-agent execution:** Consult [antigravity.md](references/antigravity.md) for pragmatic Primary Agent vs. worker delegation (`inherit` model default), parallel task workspace partitioning (`Workspace="share"`, `run_workflow`, `swarm`), and zero-duplication Brain Artifact pointers.
 
-Keep documents readable in one sitting: a 1-requirement change needs only ~15–30 lines per file, one-line design bullets, and no `ADR-NNN` block when existing constraints fix the approach. Never pad sections by repeating prose across files. Do not impose `docs/specs/` on unrelated edits, and respect the user's authorization scope (authoring authorization does not authorize implementation, and implementation authorization does not authorize publishing or deployment).
+- **One-sitting brevity:** Keep a 1-requirement change to ~15–30 lines per file, use one-line design bullets, and omit `ADR-NNN` when existing constraints fix the approach. Never pad sections by repeating prose across files.
+- **Scope and authorization boundaries:** Do not impose `docs/specs/` on unrelated edits. Authoring authorization does not authorize implementation, and implementation authorization does not authorize publishing or deployment.
 
 ## Ground the package
 
 1. Read the request, repository instructions, relevant code and tests, and related specifications. Record actual paths, interfaces, constraints, and observed behavior. In brownfield code, distinguish current baseline behavior from requested changes; never invent APIs or user quotations.
 2. Inspect `docs/specs/INDEX.md` and existing packages. If the index is absent, inventory existing packages before creating it from [templates.md](references/templates.md). Do not mistake a missing index for an empty repository.
-3. Use `docs/specs/<YYYY-MM-DD-feature-slug>/` for a new package. Allocate repository-wide `REQ-NNN` and `ADR-NNN` IDs (zero-padded to at least three digits: `REQ-001`..`REQ-999`, `REQ-1000`+, preserving established repository conventions) above the highest allocation across active, historical, and index-reserved specs. When parallel branches may allocate IDs, recheck `INDEX.md` against the target base branch before saving or merging; never reuse retired IDs. Use `AC-<requirement-number>-<ordinal>` (`AC-001-1`); cross-spec links include `<feature-id>/REQ-NNN` and a relative link.
+3. Name new packages `docs/specs/<YYYY-MM-DD-feature-slug>/`:
+   - Allocate repository-wide `REQ-NNN` and `ADR-NNN` IDs (zero-padded to at least three digits: `REQ-001`..`REQ-999`, `REQ-1000`+, preserving established repository conventions) above the highest allocation across active, historical, and index-reserved specs.
+   - When parallel branches may allocate IDs, recheck `INDEX.md` against the target base branch before saving or merging; never reuse retired IDs.
+   - Use `AC-<requirement-number>-<ordinal>` (`AC-001-1`); cross-spec links include `<feature-id>/REQ-NNN` and a relative link.
 4. Ask only for missing decisions that materially affect correctness or scope. Record ordinary, reversible assumptions explicitly. If the owner explicitly defers a decision, scope it as `[PROVISIONAL]`; never disguise an open question as settled behavior.
 
 ## Document responsibilities
@@ -48,31 +52,40 @@ Write `spec.md` and `decisions.md` first.
 
 ### 2. Gate 1: normative review
 
-Complete the Gate 1 table in `decisions.md` with concrete evidence, replacing `UNCHECKED` with `PASS` or `FAIL` (when `python3` is available, run `python3 <skill-dir>/scripts/validate_specs.py docs/specs/<feature-id> --stage gate1`; pass `[target]` positionally—do not pass `--repo` or `--root`, and do not invoke the retired `spec-standard/scripts/spec_checker.py`). Fix any `FAIL` or `UNCHECKED` check before writing or updating `design.md`, `tasks.md`, or `verification.md`.
+Complete the Gate 1 table in `decisions.md` with concrete evidence, replacing `UNCHECKED` with `PASS` or `FAIL`:
 
-Owner-deferred `[PROVISIONAL]` items pass Gate 1's criteria and open-decision checks (`PASS`) only when settled criteria are observable and deferred AC IDs are explicitly reserved and scoped; this permits design derivation, not coding of deferred behavior.
+- When `python3` is available, run `python3 <skill-dir>/scripts/validate_specs.py docs/specs/<feature-id> --stage gate1` (passing `<target>` positionally).
+- Fix any `FAIL` or `UNCHECKED` check before writing or updating `design.md`, `tasks.md`, or `verification.md`.
+- Owner-deferred `[PROVISIONAL]` items pass Gate 1's criteria and open-decision checks (`PASS`) only when settled criteria are observable and deferred AC IDs are explicitly reserved and scoped; this permits design derivation, not coding of deferred behavior.
 
 ### 3. Derive design, tasks, and verification plans
 
-After Gate 1 passes, write `design.md`, `tasks.md`, and `verification.md` using [templates.md](references/templates.md). Map actual paths/symbols, boundary handling, owned task write-sets (`- Files:`), and task dependencies (tasks with `Dependencies: None` and strictly disjoint `Files` sets may execute concurrently in isolated workspaces; overlapping `Files` sets must serialize). Map every task to at least one requirement; reproduce bugs first when feasible.
+After Gate 1 passes, write `design.md`, `tasks.md`, and `verification.md` using [templates.md](references/templates.md):
 
-Write `## Planned checks` (`### AC-001-1 (REQ-001)` with `Execution: Not run.`) before execution. Leave `## Execution evidence` and `## Real-world observations` unpopulated until checks actually run; a plan must never claim a test ran.
+- Map actual paths/symbols, boundary handling, owned task write-sets (`- Files:`), and task dependencies.
+- Tasks with `Dependencies: None` and strictly disjoint `Files` sets may execute concurrently in isolated workspaces; overlapping `Files` sets must serialize.
+- Map every task to at least one requirement, and reproduce bugs first when feasible.
+- Write `## Planned checks` (`### AC-001-1 (REQ-001)` with `Execution: Not run.`) before execution. Leave `## Execution evidence` and `## Real-world observations` unpopulated until checks actually run; a plan must never claim a test ran.
 
 ### 4. Gate 2: coverage and readiness
 
-In `tasks.md`, give every acceptance criterion a row linking to its requirement, `ADR-NNN` (or `[Rationale](./decisions.md#architectural-rationale)` when constrained), design section, task, and planned verification anchor. Verify backward scope (every component and task serves a requirement) and reference/catalog consistency.
+In `tasks.md`, give every acceptance criterion a row linking to its requirement, `ADR-NNN` (or `[Rationale](./decisions.md#architectural-rationale)` when constrained), design section, task, and planned verification anchor:
 
-Rows start `UNCHECKED`; record `PASS`, `FAIL`, or `BLOCKED` with reasons (`PASS` validates the plan, not execution). Owner-deferred criteria and dependent tasks stay `BLOCKED`. When `python3` is available, run `python3 <skill-dir>/scripts/validate_specs.py docs/specs/<feature-id>` to verify links, anchors, parallel task `Files:` write-sets, Gate 1/2 states, and ID uniqueness for `<feature-id>` against all repository packages (pass `--all` on `docs/specs` to audit historical cross-package duplicates too); otherwise check them manually. Any `FAIL` or `UNCHECKED` row blocks implementation; independent settled work may proceed when all non-blocked rows pass and the owner authorizes that scope.
+- Verify backward scope (every component and task serves a requirement) and reference/catalog consistency.
+- Rows start `UNCHECKED`; record `PASS`, `FAIL`, or `BLOCKED` with reasons (`PASS` validates the plan, not execution). Owner-deferred criteria and dependent tasks stay `BLOCKED`.
+- When `python3` is available, run `python3 <skill-dir>/scripts/validate_specs.py docs/specs/<feature-id>` to verify links, anchors, parallel task `Files:` write-sets, Gate 1/2 states, and ID uniqueness against all repository packages (pass `--all` on `docs/specs` to audit historical cross-package duplicates too); otherwise check them manually.
+- Any `FAIL` or `UNCHECKED` row blocks implementation; independent settled work may proceed when all non-blocked rows pass and the owner authorizes that scope.
 
 ### 5. Execute only within authorization; record reality
 
-Present the package and any `[PROVISIONAL]` boundaries. Record explicit human authorization and covered scope in ordinary language (no magic word required; reuse existing authorization when it clearly covers the package and scope).
-
-Keep tasks and `verification.md` current during authorized execution, appending dated runs without overwriting earlier failed runs. Revalidate affected gates when normative or derived plans change. Follow [lifecycle.md](references/lifecycle.md) for defects, `[PROVISIONAL]` descoping, delta chains, and transitions: passing tasks and checks with zero `BLOCKED` criteria permits `In-Testing`; `Verified` additionally requires real usage and explicit human confirmation.
+- Present the package and any `[PROVISIONAL]` boundaries. Record explicit human authorization and covered scope in ordinary language (no magic word required; reuse existing authorization when it clearly covers the package and scope).
+- Keep tasks and `verification.md` current during authorized execution, appending dated runs without overwriting earlier failed runs.
+- Revalidate affected gates when normative or derived plans change, and follow [lifecycle.md](references/lifecycle.md) for defects, `[PROVISIONAL]` descoping, delta chains, and transitions.
+- Passing tasks and checks with zero `BLOCKED` criteria permits `In-Testing`; `Verified` additionally requires real usage and explicit human confirmation.
 
 ## Review an existing package
 
-Keep reviews read-only: do not modify package files or write review files inside `docs/specs/` unless the user asks. Read [lifecycle.md](references/lifecycle.md) and [templates.md](references/templates.md) (and run `python3 <skill-dir>/scripts/validate_specs.py docs/specs/<feature-id>` when `python3` is available), then audit:
+Keep reviews read-only: do not modify package files or write review files inside `docs/specs/` unless the user asks. Read [lifecycle.md](references/lifecycle.md) and [templates.md](references/templates.md) (and run `python3 <skill-dir>/scripts/validate_specs.py --check-paths docs/specs/<feature-id>` when `python3` is available), then audit:
 
 1. **Codebase grounding and drift:** Verify cited paths, interfaces, and live code against `spec.md` and `design.md`, flagging phantom APIs or out-of-band code drift.
 2. **Normative rigor and Gate 1 honesty:** Check attributable intent, explicit non-goals, falsifiable success/boundary ACs, genuine multi-option ADRs vs. constrained rationale, and whether Gate 1 `PASS` claims match reality.

@@ -10,7 +10,7 @@ Turn user intent and repository evidence into an implementable, verifiable speci
 ## When to Use
 
 - Writing a new feature specification grounded in repository code and user intent.
-- Updating an existing `docs/specs/` package, authoring a linked delta, triaging a defect (Case 1, Case 2, or Case 3), or advancing lifecycle status.
+- Updating an existing `docs/specs/` package, authoring a linked delta, triaging a defect (**Case 1** updates `tasks.md` and `verification.md` in place with zero new files; **Case 2** supersedes ADRs; **Case 3** opens a linked delta on tested specs), or advancing lifecycle status.
 - Auditing or reviewing an existing `docs/specs/<feature-id>/` package against live code, traceability, and lifecycle rules (read-only unless edits are requested).
 - Implementing tasks governed by an approved `docs/specs/<feature-id>/` package while maintaining execution evidence.
 
@@ -95,14 +95,14 @@ Check `First entered In-Testing`, `## Approvals and lifecycle history`, and `ver
 
 ### Three Defect Cases
 
-- **Case 1 (Implementation defect - requirements and design remain valid):** Keep `REQ`/`AC` and accepted `ADR` bodies unchanged (mint zero `REQ-NNN` IDs). Reopen to `In-Progress` in `spec.md` and `INDEX.md`, add an unchecked `- [ ]` reproducer/fix task, append a new `### Run N — YYYY-MM-DD` in `verification.md`, and return to `In-Testing` (keeping original `First entered In-Testing`).
+- **Case 1 (Implementation defect - requirements and design remain valid):** Keep `REQ`/`AC` and accepted `ADR` bodies unchanged (mint zero `REQ-NNN` IDs and create zero new package files). Reopen to `In-Progress` in `spec.md` and `INDEX.md`, add an unchecked `- [ ]` reproducer/fix task in `tasks.md`, append a new `### Run N — YYYY-MM-DD` in `verification.md`, and return to `In-Testing` (keeping original `First entered In-Testing`).
 - **Case 2 (Design or architecture defect - `REQ`/`AC` remain achievable):** Keep `REQ`/`AC` unchanged (mint zero `REQ-NNN` IDs). Return to `Planning` (keeping `First entered In-Testing`), append a new `ADR-NNN` (`State: Superseded by ADR-NNN` on the old ADR), reset affected Gate 1/2 rows to `UNCHECKED`, update derived docs, and re-verify. If an architectural failure on a tested package also forces changing `REQ`/`AC` (Case 2 + Case 3 coupled), record both the new `ADR-NNN` and changed `REQ-NNN` in a linked delta package instead of reopening the frozen parent.
 - **Case 3 (Missing or changed requirement):** Check `First entered In-Testing` first; amend in place if `Never`, or create a linked delta package minting new `REQ-NNN` IDs if tested.
 - **Descoping `[PROVISIONAL]` items / Out-of-band drift:** To ship settled work in a never-tested package before resolving a `[PROVISIONAL]` item, split the `[PROVISIONAL]` requirement (retaining its `REQ-NNN` ID) into a new `Planning` package or retire its ID into `Non-goals` without reuse, remove its `BLOCKED` rows/tasks, and re-validate Gates 1 and 2. For out-of-band code drift against an `In-Testing`/`Verified` spec, report exact `file:line` vs `REQ`/`AC` discrepancies to the owner and route as Case 1 or Case 3.
 
 ## Reviewing an Existing Package
 
-Keep reviews read-only unless edits are requested. Audit four areas:
+Keep reviews read-only unless edits are requested (when running `validate_specs.py` locally, pass `--check-paths` to verify cited `design.md` and `tasks.md` paths on disk). Audit four areas:
 
 1. **Codebase grounding and drift:** Verify cited paths, symbols, and live code against `spec.md` and `design.md`.
 2. **Normative rigor and Gate 1 honesty:** Check attributable intent, explicit non-goals, falsifiable success/boundary ACs, genuine multi-option ADRs vs constrained rationale, and truthful Gate 1 `PASS` evidence.

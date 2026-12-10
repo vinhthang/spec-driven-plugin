@@ -261,10 +261,20 @@ def _validate_gate1(
         errors.append(f"{pkg_label}/decisions.md: Gate 1 expected 6 normative checks, got {len(g1_rows)}")
     allowed = {"PASS", "UNCHECKED"} if allow_unchecked else {"PASS"}
     for row in g1_rows:
+        check_name = row[0] if row else "unknown"
         token = _status_token(row[1]) if len(row) >= 2 else ""
+        if len(row) < 3:
+            errors.append(
+                f"{pkg_label}/decisions.md: Gate 1 check '{check_name}' expected 3 columns (Check, Status, Evidence), got {len(row)}"
+            )
         if token not in allowed:
-            check_name = row[0] if row else "unknown"
             errors.append(f"{pkg_label}/decisions.md: Gate 1 check '{check_name}' is '{token or 'missing'}' (expected PASS)")
+        elif token != "UNCHECKED" and len(row) >= 3:
+            evidence = row[2].strip("` -—").strip()
+            if not evidence or evidence.lower() in {"n/a", "none"}:
+                errors.append(
+                    f"{pkg_label}/decisions.md: Gate 1 check '{check_name}' is '{token}' without concrete evidence"
+                )
 
 
 def _validate_gate2_and_tasks(
@@ -315,6 +325,22 @@ def _validate_gate2_and_tasks(
         token = _status_token(row[-1])
         if token not in allowed:
             errors.append(f"{pkg_label}/tasks.md: Gate 2 row '{ac_id}' has invalid status '{token}' for {status}")
+        if len(row) != 7:
+            errors.append(
+                f"{pkg_label}/tasks.md: Gate 2 row '{ac_id}' expected 7 columns, got {len(row)}"
+            )
+        elif token in allowed and token != "UNCHECKED":
+            for col_idx, col_name in (
+                (2, "ADR or rationale"),
+                (3, "Design"),
+                (4, "Task"),
+                (5, "Planned verification"),
+            ):
+                cell_val = row[col_idx].strip("` -—").strip()
+                if not cell_val or (token == "PASS" and cell_val.lower() in {"n/a", "none"}):
+                    errors.append(
+                        f"{pkg_label}/tasks.md: Gate 2 row '{ac_id}' missing '{col_name}' traceability entry"
+                    )
     allowed_bullets = {"PASS", "UNCHECKED"} if allow_unchecked else {"PASS"}
     for bullet_name in ("Backward scope check", "Reference and catalog consistency"):
         m = re.search(rf"^[-*]\s+{re.escape(bullet_name)}:\s*(.+)$", g2_section, re.MULTILINE)
@@ -652,6 +678,68 @@ def _validate_verification(
             errors.append(f"{pkg_label}/verification.md: Real-world observations missing confirmation for Verified")
 
 
+def _validate_cited_paths(
+    pkg_dir: Path,
+    contents: dict[str, str],
+    workspace_root: Path,
+    pkg_label: str,
+    errors: list[str],
+) -> None:
+    """Verify cited file paths in design.md and tasks.md exist under workspace_root."""
+    raw_entries: list[tuple[str, str]] = []
+    if "design.md" in contents:
+        comp_sec = _extract_section(contents["design.md"], "Components")
+        for row in _parse_table_rows(comp_sec):
+            if len(row) >= 2:
+                for tok in row[1].split(","):
+                    raw_entries.append(("design.md", tok))
+    if "tasks.md" in contents:
+        for _, fields in _parse_task_blocks(contents["tasks.md"]):
+            for tok in fields.get("Files", "").split(","):
+                raw_entries.append(("tasks.md", tok))
+
+    seen: set[tuple[str, str]] = set()
+    rel_files: list[str] | None = None
+    for doc_name, raw_tok in raw_entries:
+        norm = _normalize_file_token(raw_tok)
+        if not norm or (doc_name, norm) in seen:
+            continue
+        seen.add((doc_name, norm))
+
+        if _has_glob(norm):
+            static_root_str = _glob_static_root(norm)
+            if norm.startswith(".."):
+                static_root = (pkg_dir / static_root_str).resolve()
+            else:
+                static_root = (workspace_root / static_root_str.lstrip("/")).resolve()
+            if not static_root.is_relative_to(workspace_root):
+                errors.append(f"{pkg_label}/{doc_name}: cited path '{norm}' escapes workspace root")
+                continue
+            if rel_files is None:
+                rel_files = [
+                    p.relative_to(workspace_root).as_posix()
+                    for p in workspace_root.rglob("*")
+                    if ".git" not in p.parts
+                ]
+            pat = norm.lstrip("/")
+            if not any(_glob_match(pat, cand) for cand in rel_files):
+                errors.append(
+                    f"{pkg_label}/{doc_name}: cited glob '{norm}' matched no existing files under workspace root"
+                )
+        else:
+            if norm.startswith(".."):
+                dest = (pkg_dir / norm).resolve()
+            else:
+                dest = (workspace_root / norm.lstrip("/")).resolve()
+            if not dest.is_relative_to(workspace_root):
+                errors.append(f"{pkg_label}/{doc_name}: cited path '{norm}' escapes workspace root")
+                continue
+            if not dest.exists():
+                errors.append(
+                    f"{pkg_label}/{doc_name}: cited path '{norm}' does not exist under workspace root"
+                )
+
+
 def _validate_single_package(
     pkg_dir: Path,
     *,
@@ -661,6 +749,7 @@ def _validate_single_package(
     index_records: dict[str, dict[str, Any]],
     slug_cache: dict[Path, set[str]],
     errors: list[str],
+    check_paths: bool = False,
 ) -> tuple[list[str], list[str]]:
     """Validate one spec package directory and return (declared_reqs, declared_adrs)."""
     pkg_id = pkg_dir.name
@@ -789,6 +878,8 @@ def _validate_single_package(
             )
         if "verification.md" in contents and not is_workspace_planning:
             _validate_verification(contents["verification.md"], spec_acs, status, pkg_id, errors)
+    if check_paths:
+        _validate_cited_paths(pkg_dir, contents, workspace_root, pkg_id, errors)
 
     return unique_reqs, unique_adrs
 
@@ -814,7 +905,13 @@ def _resolve_specs_dir(root: Path) -> tuple[Path | None, Path | None]:
     return None, None
 
 
-def validate_workspace(root: Path | str, *, stage: str = "full", force_all: bool = False) -> dict[str, Any]:
+def validate_workspace(
+    root: Path | str,
+    *,
+    stage: str = "full",
+    force_all: bool = False,
+    check_paths: bool = False,
+) -> dict[str, Any]:
     """Validate all specs (or one package) under root and return structured report."""
     errors: list[str] = []
     specs_dir, single_pkg = _resolve_specs_dir(Path(root))
@@ -853,6 +950,7 @@ def validate_workspace(root: Path | str, *, stage: str = "full", force_all: bool
                 index_records=index_records,
                 slug_cache=slug_cache,
                 errors=errors,
+                check_paths=check_paths,
             )
         else:
             spec_p = pkg_dir / "spec.md"
@@ -890,10 +988,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("target", nargs="?", default=".", help="Workspace root, docs/specs, or package path")
     parser.add_argument("--all", action="store_true", help="Validate all packages under docs/specs")
     parser.add_argument("--stage", choices=("gate1", "full"), default="full", help="Validation stage")
+    parser.add_argument(
+        "--check-paths",
+        action="store_true",
+        help="Verify cited design.md and tasks.md file paths exist under workspace root",
+    )
     parser.add_argument("--json", action="store_true", help="Emit JSON output")
     args = parser.parse_args(argv)
 
-    report = validate_workspace(Path(args.target), stage=args.stage, force_all=args.all)
+    report = validate_workspace(
+        Path(args.target),
+        stage=args.stage,
+        force_all=args.all,
+        check_paths=args.check_paths,
+    )
 
     if args.json:
         print(json.dumps(report, indent=2))

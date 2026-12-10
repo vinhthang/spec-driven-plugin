@@ -81,6 +81,8 @@ Mark `AC-001-2`'s row in Gate 2 and dependent tasks `BLOCKED`, and add a matchin
 
 Use in a linked delta package when changing or retiring behavior from a package that has reached testing (`First entered In-Testing` is set). Mint new repo-wide `REQ-NNN` IDs; new added behavior in a delta uses the standard `### REQ-NNN` pattern.
 
+For small constrained deltas inheriting parent architecture, keep `decisions.md` to a 1–2 line `## Architectural rationale` (`- Governs: REQ-NNN`) and `design.md` to a 1-row `## Components` table. **Case 1 implementation bugfixes** update the existing package's `tasks.md` and `verification.md` in place with zero new files.
+
 ```markdown
 ### REQ-002: <Changed behavior>
 
