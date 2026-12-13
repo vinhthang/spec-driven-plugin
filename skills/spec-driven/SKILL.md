@@ -47,7 +47,7 @@ Write `spec.md` and `decisions.md` first.
 
 - Include the problem, grounded repository facts, explicit `Non-goals`, and attributable `Source intent` per requirement: a verbatim user quote, an observed defect, or an explained derivation from a named decision or standard.
 - Use observable EARS statements: `WHEN <event>, THE <system> SHALL <behavior>`; use `WHILE` for state-dependent behavior and `IF ... THEN` for boundaries/failures. Give each requirement both success and boundary/failure criteria (use inspectable artifact checks for documentation-only behavior; do not invent runtime failures).
-- Add an `ADR-NNN` block only when choosing among at least two genuinely viable options, comparing costs and risks. When constraints leave only one viable approach, omit `ADR-NNN` and explain those constraints under `## Architectural rationale` with `- Governs: REQ-NNN`.
+- Add an `ADR-NNN` block only when choosing among at least two genuinely viable options, comparing costs and risks. When an `ADR-NNN` chooses among options, state the **Inversion Bound**—the concrete scale, latency, or failure threshold at which a rejected simpler design would win. When constraints leave only one viable approach, omit `ADR-NNN` and explain those constraints under `## Architectural rationale` with `- Governs: REQ-NNN`.
 - Mark owner-deferred requirements `### REQ-NNN: <Title> [PROVISIONAL]` with `Open question`, `Owner deferral`, `Blocked scope`, and reserved `Deferred [PROVISIONAL]` AC IDs per [templates.md](references/templates.md). Unowned `TODO`/`TBD` text and vague behavior fail Gate 1.
 
 ### 2. Gate 1: normative review
@@ -63,6 +63,7 @@ Complete the Gate 1 table in `decisions.md` with concrete evidence, replacing `U
 After Gate 1 passes, write `design.md`, `tasks.md`, and `verification.md` using [templates.md](references/templates.md):
 
 - Map actual paths/symbols, boundary handling, owned task write-sets (`- Files:`), and task dependencies.
+- **Algebraic projection (stateful/concurrent scope only):** When a feature mutates lifecycle state, concurrency/locks, retries, queues, or rollback order (skip for stateless CRUD/CLI work), define explicit invariants (`INV-1..N`) and a `State × Event -> NextState, Effect` transition matrix in `design.md` covering duplicate delivery, out-of-order events, boundary inputs, and mid-transition crashes, and map each `INV-k` to a concrete planned check in `tasks.md` / `verification.md` (and `exit_plan_mode` RED assertions).
 - Tasks with `Dependencies: None` and strictly disjoint `Files` sets may execute concurrently in isolated workspaces; overlapping `Files` sets must serialize.
 - Map every task to at least one requirement, and reproduce bugs first when feasible.
 - Write `## Planned checks` (`### AC-001-1 (REQ-001)` with `Execution: Not run.`) before execution. Leave `## Execution evidence` and `## Real-world observations` unpopulated until checks actually run; a plan must never claim a test ran.
