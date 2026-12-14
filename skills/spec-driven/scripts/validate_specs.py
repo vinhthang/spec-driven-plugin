@@ -286,6 +286,7 @@ def _validate_gate2_and_tasks(
     pkg_label: str,
     errors: list[str],
     *,
+    unique_reqs: list[str] | None = None,
     single_target: bool = True,
     allow_unchecked: bool = False,
 ) -> None:
@@ -353,10 +354,42 @@ def _validate_gate2_and_tasks(
 
     if status in {"In-Testing", "Verified"} and re.search(r"^\s*[-*]\s+\[\s\]", strip_fenced_code_blocks(tasks_text), re.MULTILINE):
         errors.append(f"{pkg_label}/tasks.md: unchecked task '- [ ]' remains in {status}")
+    parsed_tasks = _parse_task_blocks(tasks_text)
+    any_covers_field = any("Covers" in fields for _, fields in parsed_tasks)
+    require_covers = (not allow_unchecked) and (single_target or any_covers_field)
+    declared_reqs_set = set(unique_reqs or ())
+    for title, fields in parsed_tasks:
+        covers_raw = fields.get("Covers", "")
+        covered_reqs = REQ_TOKEN_RE.findall(covers_raw)
+        covered_acs = re.findall(r"\bAC-\d+-\d+\b", covers_raw)
+        if require_covers and not covered_reqs:
+            errors.append(
+                f"{pkg_label}/tasks.md: task '{title}' missing required '- Covers: REQ-NNN' requirement mapping"
+            )
+        if declared_reqs_set:
+            for req_tok in dict.fromkeys(covered_reqs):
+                if req_tok not in declared_reqs_set:
+                    errors.append(
+                        f"{pkg_label}/tasks.md: task '{title}' '- Covers:' references unknown requirement '{req_tok}'"
+                    )
+        covered_reqs_set = set(covered_reqs)
+        if spec_acs_set:
+            for ac_tok in dict.fromkeys(covered_acs):
+                if ac_tok not in spec_acs_set:
+                    errors.append(
+                        f"{pkg_label}/tasks.md: task '{title}' '- Covers:' references unknown/phantom AC '{ac_tok}'"
+                    )
+                elif covered_reqs_set:
+                    parent_req = f"REQ-{ac_tok.split('-')[1]}"
+                    if parent_req not in covered_reqs_set:
+                        errors.append(
+                            f"{pkg_label}/tasks.md: task '{title}' '- Covers:' lists '{ac_tok}' without its parent '{parent_req}'"
+                        )
     _validate_task_parallelism(
         tasks_text,
         pkg_label,
         errors,
+        parsed_tasks=parsed_tasks,
         single_target=single_target,
         allow_unchecked=allow_unchecked,
     )
@@ -385,20 +418,37 @@ def _parse_task_blocks(tasks_text: str) -> list[tuple[str, dict[str, str]]]:
 
 
 _UNBLOCKED_VALUES = {"", "none", "n/a", "-"}
+_NEW_MARKER_RE = re.compile(r"\s*\(new\)\s*$", re.IGNORECASE)
 
 
-def _normalize_file_token(raw_tok: str) -> str:
-    """Normalize a `- Files:` token by stripping links, `::symbol`, and `./`."""
-    tok = raw_tok.strip("` ").strip()
+def _parse_file_token(raw_tok: str) -> tuple[str, bool]:
+    """Parse a `- Files:` / `Components` token into `(normalized_path, has_new_marker)`."""
+    tok = raw_tok.strip()
+    is_new = False
+    if _NEW_MARKER_RE.search(tok):
+        tok = _NEW_MARKER_RE.sub("", tok).strip()
+        is_new = True
+    tok = tok.strip("` ").strip()
+    if _NEW_MARKER_RE.search(tok):
+        tok = _NEW_MARKER_RE.sub("", tok).strip()
+        is_new = True
     if not tok or tok.lower() in {"none", "n/a", "-"}:
-        return ""
+        return "", False
     link_m = re.match(r"^\[[^\]]*\]\(([^)]+)\)$", tok)
     if link_m:
         tok = link_m.group(1).strip("<> ")
     tok = tok.split("::", 1)[0].strip("` ").strip()
-    if not tok:
-        return ""
-    return posixpath.normpath(tok)
+    if _NEW_MARKER_RE.search(tok):
+        tok = _NEW_MARKER_RE.sub("", tok).strip()
+        is_new = True
+    if not tok or tok.lower() in {"none", "n/a", "-"}:
+        return "", False
+    return posixpath.normpath(tok), is_new
+
+
+def _normalize_file_token(raw_tok: str) -> str:
+    """Normalize a `- Files:` token by stripping `(new)`, links, `::symbol`, and `./`."""
+    return _parse_file_token(raw_tok)[0]
 
 
 def _task_depends_on(deps_raw: str, target_title: str) -> bool:
@@ -478,11 +528,13 @@ def _validate_task_parallelism(
     pkg_label: str,
     errors: list[str],
     *,
+    parsed_tasks: list[tuple[str, dict[str, str]]] | None = None,
     single_target: bool = True,
     allow_unchecked: bool = False,
 ) -> None:
     """Ensure concurrently executable unblocked tasks declare disjoint non-empty `- Files:` write-sets."""
-    parsed_tasks = _parse_task_blocks(tasks_text)
+    if parsed_tasks is None:
+        parsed_tasks = _parse_task_blocks(tasks_text)
     any_files_field = any("Files" in fields for _, fields in parsed_tasks)
     require_files = (not allow_unchecked) and (single_target or any_files_field)
 
@@ -682,6 +734,7 @@ def _validate_cited_paths(
     pkg_dir: Path,
     contents: dict[str, str],
     workspace_root: Path,
+    status: str,
     pkg_label: str,
     errors: list[str],
 ) -> None:
@@ -698,13 +751,17 @@ def _validate_cited_paths(
             for tok in fields.get("Files", "").split(","):
                 raw_entries.append(("tasks.md", tok))
 
-    seen: set[tuple[str, str]] = set()
-    rel_files: list[str] | None = None
+    entries_by_key: dict[tuple[str, str], bool] = {}
     for doc_name, raw_tok in raw_entries:
-        norm = _normalize_file_token(raw_tok)
-        if not norm or (doc_name, norm) in seen:
+        norm, is_new = _parse_file_token(raw_tok)
+        if not norm:
             continue
-        seen.add((doc_name, norm))
+        key = (doc_name, norm)
+        entries_by_key[key] = is_new if key not in entries_by_key else (entries_by_key[key] and is_new)
+
+    rel_files: list[str] | None = None
+    for (doc_name, norm), all_marked_new in entries_by_key.items():
+        allow_missing = all_marked_new and status in {"Planning", "In-Progress"}
 
         if _has_glob(norm):
             static_root_str = _glob_static_root(norm)
@@ -714,6 +771,8 @@ def _validate_cited_paths(
                 static_root = (workspace_root / static_root_str.lstrip("/")).resolve()
             if not static_root.is_relative_to(workspace_root):
                 errors.append(f"{pkg_label}/{doc_name}: cited path '{norm}' escapes workspace root")
+                continue
+            if allow_missing:
                 continue
             if rel_files is None:
                 rel_files = [
@@ -734,7 +793,7 @@ def _validate_cited_paths(
             if not dest.is_relative_to(workspace_root):
                 errors.append(f"{pkg_label}/{doc_name}: cited path '{norm}' escapes workspace root")
                 continue
-            if not dest.exists():
+            if not allow_missing and not dest.exists():
                 errors.append(
                     f"{pkg_label}/{doc_name}: cited path '{norm}' does not exist under workspace root"
                 )
@@ -873,13 +932,14 @@ def _validate_single_package(
                 provisional_acs,
                 pkg_id,
                 errors,
+                unique_reqs=unique_reqs,
                 single_target=single_target,
                 allow_unchecked=is_workspace_planning,
             )
         if "verification.md" in contents and not is_workspace_planning:
             _validate_verification(contents["verification.md"], spec_acs, status, pkg_id, errors)
     if check_paths:
-        _validate_cited_paths(pkg_dir, contents, workspace_root, pkg_id, errors)
+        _validate_cited_paths(pkg_dir, contents, workspace_root, status, pkg_id, errors)
 
     return unique_reqs, unique_adrs
 
@@ -937,6 +997,8 @@ def validate_workspace(
     if single_pkg is not None and single_pkg not in all_pkg_dirs:
         all_pkg_dirs = sorted([*all_pkg_dirs, single_pkg])
     target_dirs = [single_pkg] if single_pkg else all_pkg_dirs
+    if not target_dirs:
+        errors.append(f"No specification packages found under '{specs_dir}'")
     req_owners: dict[str, list[str]] = {}
     adr_owners: dict[str, list[str]] = {}
 

@@ -27,8 +27,8 @@ Turn user intent and repository evidence into an implementable, verifiable speci
 | --- | --- |
 | `docs/specs/INDEX.md` | Repository catalog tracking `Feature ID`, `Title`, `Status`, `REQ IDs`, `ADR IDs`, and spec links. Keep synchronized with `spec.md` and `decisions.md`. |
 | `spec.md` | Intent, codebase grounding, non-goals, EARS requirements, acceptance criteria, `First entered In-Testing`, and approval/lifecycle history. |
-| `decisions.md` | Architectural rationale, multi-option `ADR-NNN` tradeoffs (only when >=2 viable options exist), and Gate 1 normative review. Cannot override `spec.md`. |
-| `design.md` | Concrete components, paths/symbols, interfaces, data/control flow, and boundary handling derived after Gate 1 passes. |
+| `decisions.md` | Architectural rationale, multi-option `ADR-NNN` tradeoffs with Inversion bounds (only when >=2 viable options exist), and Gate 1 normative review. Cannot override `spec.md`. |
+| `design.md` | Concrete components, paths/symbols, interfaces, data/control flow, stateful `INV-1..N` / `State × Event` matrices when applicable, and boundary handling derived after Gate 1 passes. |
 | `tasks.md` | Actionable work items with owned `- Files:` write-sets, dependencies, and Gate 2 bidirectional traceability table. |
 | `verification.md` | Planned checks (`### AC-NNN-M (REQ-NNN)`) written before coding, followed by dated `### Run N — YYYY-MM-DD` execution logs and real-world observations. |
 
@@ -46,7 +46,7 @@ Turn user intent and repository evidence into an implementable, verifiable speci
 1. Write `spec.md` and `decisions.md` before creating `design.md`, `tasks.md`, or `verification.md`.
 2. Give every requirement attributable `Source intent` (verbatim user quote, observed defect, or derivation from a named decision/standard) and explicit `Non-goals`.
 3. Write observable EARS statements (`WHEN <event>, THE <system> SHALL <behavior>`, `WHILE` for state, `IF ... THEN` for boundaries/failures) with both success and boundary/failure acceptance criteria.
-4. Add `## ADR-NNN: <Title>` only when choosing among at least two genuinely viable options. When codebase constraints leave one viable path, omit `ADR-NNN` and record constraints under `## Architectural rationale` with `- Governs: REQ-NNN`.
+4. Add `## ADR-NNN: <Title>` only when choosing among at least two genuinely viable options, and state the **Inversion bound**—the concrete scale, latency, or failure threshold at which a rejected simpler option would win. When codebase constraints leave one viable path, omit `ADR-NNN` and record constraints under `## Architectural rationale` with `- Governs: REQ-NNN`.
 5. For owner-deferred scope, use `### REQ-NNN: <Title> [PROVISIONAL]` with `Open question`, `Owner deferral`, `Blocked scope`, and reserved `Deferred [PROVISIONAL]` AC stubs. Unowned `TODO`/`TBD`/`FIXME` markers and leftover `<angle-bracket>` placeholders fail Gate 1.
 
 ### 3. Pass Gate 1 (Normative Review)
@@ -55,7 +55,7 @@ Complete all 6 checks in `decisions.md` (`## Gate 1: normative review`), replaci
 
 ### 4. Derive `design.md`, `tasks.md`, and `verification.md`
 
-1. Map concrete paths/symbols and boundary handling in `design.md`.
+1. Map concrete paths/symbols and boundary handling in `design.md` (tagging not-yet-created greenfield paths with `(new)` in `design.md` and `tasks.md` `- Files:` so `--check-paths` allows them in `Planning`/`In-Progress` and requires disk existence in `In-Testing`+). For stateful or concurrent scope only (mutating lifecycle state, locks, retries, queues, or rollback order—skip for stateless CRUD/CLI work), define explicit `INV-1..N` invariants and a `State × Event -> NextState, Effect` transition matrix in `design.md` covering duplicate delivery, out-of-order events, boundary inputs, and mid-transition crashes, and map each `INV-k` to a planned check.
 2. Partition `tasks.md` with explicit `- Files:`, `- Dependencies:`, and `- Covers:` fields per task. Tasks with `Dependencies: None` and strictly disjoint `- Files:` write-sets (including shared test files, `__init__.py`, and lockfiles) may run concurrently; overlapping `- Files:` must serialize via `- Dependencies:`. Map every task to at least one requirement and write failing reproducers first for bugs when feasible.
 3. Populate `## Planned checks` in `verification.md` (`### AC-001-1 (REQ-001)` with `Execution: Not run.`). Leave `## Execution evidence` as `No checks have been executed.` and `## Real-world observations` as `No real-world confirmation has been recorded.` until checks actually run.
 
@@ -63,7 +63,7 @@ Complete all 6 checks in `decisions.md` (`## Gate 1: normative review`), replaci
 
 1. In `tasks.md`, add one Gate 2 row per `AC` linking to `REQ-NNN`, `[ADR-NNN](./decisions.md#...)` (or `[Rationale](./decisions.md#architectural-rationale)`), design section, task anchor, and planned verification anchor, plus `- Backward scope check:` and `- Reference and catalog consistency:`.
 2. Mark settled rows `PASS` (`PASS` validates plan readiness, not execution) and `[PROVISIONAL]` rows/tasks `BLOCKED`.
-3. Run `python3 <path>/validate_specs.py docs/specs/<feature-id>` when available (or `--all` on `docs/specs`), or manually verify all links, GFM `#heading-anchors`, `INDEX.md` sync, ID uniqueness, and parallel `- Files:` disjointness. Any `FAIL` or `UNCHECKED` item blocks implementation.
+3. Run `python3 <path>/validate_specs.py docs/specs/<feature-id>` when available (pass `--check-paths` when auditing repo paths, or `--all` on `docs/specs`), or manually verify all links, GFM `#heading-anchors`, non-empty Gate 1/2 evidence, `INDEX.md` sync, ID uniqueness, and parallel `- Files:` disjointness. Any `FAIL` or `UNCHECKED` item blocks implementation.
 
 ### 6. Execute Within Authorization and Record Reality
 
@@ -105,9 +105,9 @@ Check `First entered In-Testing`, `## Approvals and lifecycle history`, and `ver
 Keep reviews read-only unless edits are requested (when running `validate_specs.py` locally, pass `--check-paths` to verify cited `design.md` and `tasks.md` paths on disk). Audit four areas:
 
 1. **Codebase grounding and drift:** Verify cited paths, symbols, and live code against `spec.md` and `design.md`.
-2. **Normative rigor and Gate 1 honesty:** Check attributable intent, explicit non-goals, falsifiable success/boundary ACs, genuine multi-option ADRs vs constrained rationale, and truthful Gate 1 `PASS` evidence.
-3. **Traceability and Gate 2 readiness:** Verify every `AC` maps across `decisions.md`, `design.md`, `tasks.md`, and `verification.md`, all `#heading-anchors` resolve, parallel tasks have disjoint `- Files:`, and planned checks are separated from actual runs.
-4. **Lifecycle and lineage compliance:** Verify `First entered In-Testing` immutability, 1-hop `Current contract` delta links, and `INDEX.md` status/ID sync.
+2. **Normative rigor and Gate 1 honesty:** Check attributable intent, explicit non-goals, falsifiable success/boundary ACs, genuine multi-option ADRs (including each ADR's Inversion bound) vs constrained rationale, and truthful Gate 1 `PASS` evidence.
+3. **Traceability, stateful invariants, and Gate 2 readiness:** Verify every `AC` (and stateful `INV-1..N` / `State × Event` transition check, when applicable) maps across `decisions.md`, `design.md`, `tasks.md`, and `verification.md`, all `#heading-anchors` resolve, parallel tasks have disjoint `- Files:`, and planned checks are separated from actual runs.
+4. **Lifecycle and lineage compliance:** Verify `First entered In-Testing` immutability, Case 1 in-place vs Case 3 delta routing, 1-hop `Current contract` delta links, and `INDEX.md` status/ID sync.
 
 Report findings by severity (`P0`/`P1` blocking correctness, traceability, or lifecycle violations; `P2` clarity advisories) with `file:line`, `REQ`/`AC` IDs, minimal fixes, and an explicit readiness verdict.
 
@@ -190,6 +190,7 @@ Explain why codebase constraints fix the approach, or introduce multi-option ADR
 - Decision: Chosen option and justification.
 - Costs and risks: Concrete tradeoffs and mitigations.
 - Rejected alternatives: Why viable alternatives were rejected.
+- Inversion bound: Concrete scale, latency, or failure threshold where a rejected simpler option wins.
 - Affected components: Actual paths and interfaces.
 
 ## Gate 1: normative review
@@ -219,7 +220,7 @@ Sources: [spec.md](./spec.md), [decisions.md](./decisions.md)
 
 ## Interfaces and flow
 
-- Signatures, inputs/outputs, control flow, and invariants.
+- Signatures, inputs/outputs, control flow, and invariants (for stateful/concurrent scope only, include `INV-1..N` and a `State × Event -> NextState, Effect` transition matrix; tag greenfield paths with `(new)`).
 
 ## Boundaries and recovery
 

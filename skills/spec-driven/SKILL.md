@@ -55,6 +55,7 @@ Write `spec.md` and `decisions.md` first.
 Complete the Gate 1 table in `decisions.md` with concrete evidence, replacing `UNCHECKED` with `PASS` or `FAIL`:
 
 - When `python3` is available, run `python3 <skill-dir>/scripts/validate_specs.py docs/specs/<feature-id> --stage gate1` (passing `<target>` positionally).
+- When `ai-review-plugin` is available, optionally run `spec-review` on `spec.md` + `decisions.md` before deriving downstream plans.
 - Fix any `FAIL` or `UNCHECKED` check before writing or updating `design.md`, `tasks.md`, or `verification.md`.
 - Owner-deferred `[PROVISIONAL]` items pass Gate 1's criteria and open-decision checks (`PASS`) only when settled criteria are observable and deferred AC IDs are explicitly reserved and scoped; this permits design derivation, not coding of deferred behavior.
 
@@ -62,8 +63,8 @@ Complete the Gate 1 table in `decisions.md` with concrete evidence, replacing `U
 
 After Gate 1 passes, write `design.md`, `tasks.md`, and `verification.md` using [templates.md](references/templates.md):
 
-- Map actual paths/symbols, boundary handling, owned task write-sets (`- Files:`), and task dependencies.
-- **Algebraic projection (stateful/concurrent scope only):** When a feature mutates lifecycle state, concurrency/locks, retries, queues, or rollback order (skip for stateless CRUD/CLI work), define explicit invariants (`INV-1..N`) and a `State × Event -> NextState, Effect` transition matrix in `design.md` covering duplicate delivery, out-of-order events, boundary inputs, and mid-transition crashes, and map each `INV-k` to a concrete planned check in `tasks.md` / `verification.md` (and `exit_plan_mode` RED assertions).
+- Map actual paths/symbols, boundary handling, owned task write-sets (`- Files:`, tagging not-yet-created greenfield files with `(new)` so `--check-paths` allows them in `Planning`/`In-Progress`), and task dependencies.
+- **Algebraic projection (stateful/concurrent scope only):** When a feature mutates lifecycle state, concurrency/locks, retries, queues, or rollback order (skip for stateless CRUD/CLI work), define explicit invariants (`INV-1..N`) and a `State × Event -> NextState, Effect` transition matrix in `design.md` covering duplicate delivery, out-of-order events, boundary inputs, and mid-transition crashes, and map each `INV-k` to a concrete planned check in `tasks.md` / `verification.md`.
 - Tasks with `Dependencies: None` and strictly disjoint `Files` sets may execute concurrently in isolated workspaces; overlapping `Files` sets must serialize.
 - Map every task to at least one requirement, and reproduce bugs first when feasible.
 - Write `## Planned checks` (`### AC-001-1 (REQ-001)` with `Execution: Not run.`) before execution. Leave `## Execution evidence` and `## Real-world observations` unpopulated until checks actually run; a plan must never claim a test ran.
@@ -75,6 +76,7 @@ In `tasks.md`, give every acceptance criterion a row linking to its requirement,
 - Verify backward scope (every component and task serves a requirement) and reference/catalog consistency.
 - Rows start `UNCHECKED`; record `PASS`, `FAIL`, or `BLOCKED` with reasons (`PASS` validates the plan, not execution). Owner-deferred criteria and dependent tasks stay `BLOCKED`.
 - When `python3` is available, run `python3 <skill-dir>/scripts/validate_specs.py docs/specs/<feature-id>` to verify links, anchors, parallel task `Files:` write-sets, Gate 1/2 states, and ID uniqueness against all repository packages (pass `--all` on `docs/specs` to audit historical cross-package duplicates too); otherwise check them manually.
+- When `ai-review-plugin` is available, run `design-review` on `design.md` + `tasks.md` + `verification.md` against `spec.md` + `decisions.md` before coding settled scope.
 - Any `FAIL` or `UNCHECKED` row blocks implementation; independent settled work may proceed when all non-blocked rows pass and the owner authorizes that scope.
 
 ### 5. Execute only within authorization; record reality
@@ -89,8 +91,8 @@ In `tasks.md`, give every acceptance criterion a row linking to its requirement,
 Keep reviews read-only: do not modify package files or write review files inside `docs/specs/` unless the user asks. Read [lifecycle.md](references/lifecycle.md) and [templates.md](references/templates.md) (and run `python3 <skill-dir>/scripts/validate_specs.py --check-paths docs/specs/<feature-id>` when `python3` is available), then audit:
 
 1. **Codebase grounding and drift:** Verify cited paths, interfaces, and live code against `spec.md` and `design.md`, flagging phantom APIs or out-of-band code drift.
-2. **Normative rigor and Gate 1 honesty:** Check attributable intent, explicit non-goals, falsifiable success/boundary ACs, genuine multi-option ADRs vs. constrained rationale, and whether Gate 1 `PASS` claims match reality.
-3. **Traceability and Gate 2 readiness:** Confirm bidirectional `REQ`/`AC` coverage across `design.md`, `tasks.md`, and `verification.md`, valid `#heading-anchors`, zero gold-plated tasks, and strict separation of planned checks from actual run evidence.
+2. **Normative rigor and Gate 1 honesty:** Check attributable intent, explicit non-goals, falsifiable success/boundary ACs, genuine multi-option ADRs (including Inversion Bounds) vs. constrained rationale, and whether Gate 1 `PASS` claims match reality.
+3. **Traceability, stateful invariants, and Gate 2 readiness:** Confirm bidirectional `REQ`/`AC` (and stateful `INV-1..N` transition check, when applicable) coverage across `design.md`, `tasks.md`, and `verification.md`, valid `#heading-anchors`, zero gold-plated tasks, and strict separation of planned checks from actual run evidence.
 4. **Lifecycle and lineage compliance:** Verify `First entered In-Testing` routing (zero in-place edits to frozen `REQ`/`AC` bodies), 1-hop `Current contract` links across deltas, and `INDEX.md` status/ID synchronization.
 
 Report concrete findings ordered by severity (`P0`/`P1` blocking correctness, traceability, or lifecycle violations; `P2` advisory clarity improvements) with `file:line`, `REQ`/`AC` IDs, consequences, and minimal fixes, ending with an explicit readiness verdict.

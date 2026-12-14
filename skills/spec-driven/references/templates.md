@@ -4,7 +4,7 @@ Use these as starting structures, not pre-approved evidence. Replace `<angle-bra
 
 ## Catalog: `docs/specs/INDEX.md`
 
-Create after inventorying any existing packages. Use one 6-column row per package; keep `Status`, `REQ IDs`, and `ADR IDs` synchronized with `spec.md` and `decisions.md` (use `..` or `–` for inclusive ID ranges such as `REQ-001..REQ-003`, and commas `,` for non-contiguous IDs such as `REQ-001, REQ-003`).
+Create after inventorying any existing packages. Use one 6-column row per package; keep `Status`, `REQ IDs`, and `ADR IDs` synchronized with `spec.md` and `decisions.md` (prefer `..` for inclusive ID ranges such as `REQ-001..REQ-003`; `–` is also accepted, and use commas `,` for non-contiguous IDs such as `REQ-001, REQ-003`). `Feature ID` may be bare or backticked, and companion `ai-review-plugin` reviews may append `([review](./<feature-id>/reviews/<mode>-v<N>.json))` after `[spec](./<feature-id>/spec.md)` in column 6 while keeping `Status` synced with `spec.md`.
 
 ```markdown
 # Feature specifications
@@ -143,6 +143,7 @@ Governing specification: [spec.md](./spec.md)
 - Decision: <Chosen option and justification.>
 - Costs and risks: <Concrete consequences and mitigations.>
 - Rejected alternatives: <Why non-selected viable options were rejected.>
+- Inversion bound: <Concrete scale, latency, or failure threshold at which a rejected simpler option would win.>
 - Affected components: <Actual paths/interfaces.>
 
 ## Gate 1: normative review
@@ -185,7 +186,7 @@ Sources: [spec.md](./spec.md), [decisions.md](./decisions.md)
 None.
 ```
 
-For small single-component changes, keep `Interfaces and flow` and `Boundaries and recovery` to one or two concise bullets without repeating `spec.md`.
+For small single-component changes, keep `Interfaces and flow` and `Boundaries and recovery` to one or two concise bullets without repeating `spec.md`. Tag not-yet-created greenfield files with `(new)` (e.g., `` `src/new_mod.py` (new) ``) in `design.md` and `tasks.md` `- Files:` so `validate_specs.py --check-paths` skips missing `(new)` paths in `Planning`/`In-Progress` while enforcing disk existence in `In-Testing`+ (parallel `- Files:` overlap checks still apply). For stateful or concurrent scope only, define `INV-1..N` invariants and a `State × Event -> NextState, Effect` transition matrix under `## Interfaces and flow` covering duplicate delivery, out-of-order events, boundary inputs, and mid-transition crashes.
 
 ## `tasks.md`
 
