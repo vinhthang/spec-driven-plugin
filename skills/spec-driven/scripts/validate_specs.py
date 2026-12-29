@@ -10,6 +10,7 @@ import posixpath
 import re
 import subprocess
 import sys
+from collections.abc import Iterator
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -847,7 +848,8 @@ def _validate_execution_runs(
     *,
     single_target: bool = True,
     committed_runs: frozenset[str] = frozenset(),
-) -> None:
+) -> dict[str, list[str]]:
+    """Validate recorded runs; for a single target, return the ACs each run's title supplies the latest PASS for."""
     exec_sec = _extract_section(verif_text, "Execution evidence")
     run_blocks = [
         p for p in re.split(r"(?=^###\s+Run\s+\d+\b)", exec_sec, flags=re.MULTILINE)
@@ -855,7 +857,7 @@ def _validate_execution_runs(
     ]
     if "No checks have been executed." in exec_sec or not run_blocks:
         errors.append(f"{pkg_label}/verification.md: Execution evidence missing run record in {status}")
-        return
+        return {}
 
     raw_blocks: list[list[tuple[str, str]]] = []
     in_evidence = in_run = False
@@ -921,6 +923,7 @@ def _validate_execution_runs(
             if outcome != "PASS":
                 errors.append(f"{pkg_label}/verification.md: {ac} latest Result is '{outcome}' (expected PASS) in {status}")
 
+    relied_on_titles: dict[str, list[str]] = {}
     if single_target:
         # Only runs that supply an AC's latest PASS are evidence; earlier failed runs are history.
         relied_on: dict[int, list[str]] = {}
@@ -928,8 +931,9 @@ def _validate_execution_runs(
             if ac_outcomes.get(ac) == "PASS":
                 relied_on.setdefault(ac_run[ac], []).append(ac)
         for run_idx, acs in sorted(relied_on.items()):
+            title = raw_blocks[run_idx][0][0].lstrip("#").strip()
+            relied_on_titles[title] = acs
             if problem := _run_command_problem(raw_blocks[run_idx]):
-                title = raw_blocks[run_idx][0][0].lstrip("#").strip()
                 reason, is_missing = problem
                 # Demanding a record nobody kept would invite invented evidence, so committed history only gets a note.
                 sink = notes if is_missing and title in committed_runs else errors
@@ -950,6 +954,7 @@ def _validate_execution_runs(
                     errors.append(
                         f"{pkg_label}/verification.md: {current_ac} Execution links to '#{anchor}' which recorded '{linked_outcome}'"
                     )
+    return relied_on_titles
 
 
 def _validate_verification(
@@ -962,7 +967,9 @@ def _validate_verification(
     *,
     single_target: bool = True,
     committed_runs: frozenset[str] = frozenset(),
-) -> None:
+) -> dict[str, list[str]]:
+    """Validate verification.md and return the ACs each relied-on run supplies the latest PASS for."""
+    relied_on: dict[str, list[str]] = {}
     verif_clean = strip_fenced_code_blocks(verif_text)
     planned_sec = _extract_section(verif_text, "Planned checks")
     if not planned_sec:
@@ -975,7 +982,7 @@ def _validate_verification(
     if status in {"In-Testing", "Verified"}:
         if re.search(r"^[-*]\s+Execution:\s*(?:Not run\b|Blocked pending)", verif_clean, re.MULTILINE):
             errors.append(f"{pkg_label}/verification.md: planned check still marked Not run / Blocked pending in {status}")
-        _validate_execution_runs(
+        relied_on = _validate_execution_runs(
             verif_text, planned_sec, spec_acs, status, pkg_label, errors, notes,
             single_target=single_target, committed_runs=committed_runs,
         )
@@ -986,6 +993,24 @@ def _validate_verification(
             errors.append(f"{pkg_label}/verification.md: Real-world observations missing confirmation for Verified")
         elif single_target and not _has_iso_date(obs_sec):
             errors.append(f"{pkg_label}/verification.md: Real-world observations have no dated entry for Verified")
+    return relied_on
+
+
+_INV_DECL_RE = re.compile(r"^\s*(?:[-*]\s+|\d+[.)]\s+|\|\s*|#{2,6}\s+)[`*_]*INV-(\d+)\b", re.MULTILINE)
+_INV_REF_RE = re.compile(r"\bINV-(\d+)\b(?:`?\s*(?:\.\.|–)\s*`?(?:INV-)?(\d+)\b)?")
+
+
+def _validate_invariants(contents: dict[str, str], pkg_label: str, errors: list[str]) -> None:
+    """Require each `INV-k` that opens a design.md bullet, row, or heading to reach a task and a planned check."""
+    declared = dict.fromkeys(int(n) for n in _INV_DECL_RE.findall(strip_fenced_code_blocks(contents["design.md"])))
+    for doc, text, what in (
+        ("tasks.md", strip_fenced_code_blocks(contents["tasks.md"]), "task"),
+        ("verification.md", _extract_section(contents["verification.md"], "Planned checks"), "planned check"),
+    ):
+        cited = [(int(a), int(b or a)) for a, b in _INV_REF_RE.findall(text)]
+        for num in declared:
+            if not any(first <= num <= last for first, last in cited):
+                errors.append(f"{pkg_label}/{doc}: no {what} mentions INV-{num} declared in design.md")
 
 
 def _validate_cited_paths(
@@ -1095,7 +1120,7 @@ _GIT_LOCATION_VARS = {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_
 def _git(cwd: Path, *args: str) -> str | None:
     """Run a read-only git command, or return None when git or its history is unavailable."""
     # Hooks export repository locations relative to their own directory, which break `-C`.
-    env = {k: v for k, v in os.environ.items() if k not in _GIT_LOCATION_VARS}
+    env = {k: v for k, v in os.environ.items() if k not in _GIT_LOCATION_VARS} | {"GIT_OPTIONAL_LOCKS": "0"}
     try:
         proc = subprocess.run(
             ["git", "-C", str(cwd), *args],
@@ -1106,13 +1131,72 @@ def _git(cwd: Path, *args: str) -> str | None:
     return proc.stdout if proc.returncode == 0 else None
 
 
+def _file_history(pkg_dir: Path, name: str) -> Iterator[tuple[str, str]]:
+    """Yield (commit, text) for each committed version of a package file, oldest first."""
+    for sha in (_git(pkg_dir, "log", "--topo-order", "--reverse", "--format=%H", "--", name) or "").split():
+        if text := _git(pkg_dir, "show", f"{sha}:./{name}"):
+            yield sha, text
+
+
+def _run_titles(verif_text: str) -> set[str]:
+    evidence = _extract_section(verif_text, "Execution evidence")
+    return {t.strip() for t in re.findall(r"^###\s+(Run\s+\d+\b.*)$", evidence, re.MULTILINE)}
+
+
 def _committed_tested_runs(pkg_dir: Path) -> frozenset[str]:
     """Return run titles in HEAD's verification.md when HEAD already records the package as tested."""
     spec_text = _git(pkg_dir, "show", "HEAD:./spec.md")
     if spec_text is None or not _is_iso_date(_parse_metadata_fields(spec_text).get("First entered In-Testing", "")):
         return frozenset()
-    evidence = _extract_section(_git(pkg_dir, "show", "HEAD:./verification.md") or "", "Execution evidence")
-    return frozenset(t.strip() for t in re.findall(r"^###\s+(Run\s+\d+\b.*)$", evidence, re.MULTILINE))
+    return frozenset(_run_titles(_git(pkg_dir, "show", "HEAD:./verification.md") or ""))
+
+
+def _note_stale_evidence(
+    pkg_dir: Path,
+    workspace_root: Path,
+    tasks_text: str,
+    spec_acs: list[str],
+    relied_on: dict[str, list[str]],
+    notes: list[str],
+) -> None:
+    """Note passing runs whose tasks' `- Files:` differ now from the commit that first recorded the run."""
+    recorded: dict[str, str] = {}
+    for sha, text in _file_history(pkg_dir, "verification.md"):
+        for title in _run_titles(text) & relied_on.keys():
+            recorded.setdefault(title, sha)
+        if len(recorded) == len(relied_on):
+            break
+
+    specs_rel = pkg_dir.parent.relative_to(workspace_root).as_posix()
+    files_by_ac: dict[str, set[str]] = {}
+    for _, fields in _parse_task_blocks(tasks_text):
+        files: set[str] = set()
+        for tok in _split_file_tokens(fields.get("Files", "")):
+            if norm := _normalize_file_token(tok):
+                if norm.startswith(".."):
+                    norm = posixpath.normpath(posixpath.join(specs_rel, pkg_dir.name, norm))
+                files.add(norm.lstrip("/"))
+        for ac in _acs_in_scope(fields.get("Covers", ""), spec_acs):
+            files_by_ac.setdefault(ac, set()).update(files)
+
+    for title, acs in relied_on.items():
+        if title not in recorded or not any(files_by_ac.get(ac) for ac in acs):
+            continue
+        since = f"commit {recorded[title][:9]}"
+        diff = _git(pkg_dir, "diff", "-z", "--name-only", "--no-renames", "--no-relative", recorded[title])
+        if diff is None:
+            notes.append(f"{pkg_dir.name}/verification.md: stale-evidence check did not run for '{title}' (cannot diff {since})")
+            continue
+        # Specification files change with every status update, so they never make a run stale.
+        changed = [f for f in diff.split("\0") if f and not f.startswith(f"{specs_rel}/")]
+        stale = {ac: hits for ac in acs if (hits := {f for f in changed if any(_paths_overlap(p, f) for p in files_by_ac.get(ac, ()))})}
+        if stale:
+            paths = sorted(set().union(*stale.values()))
+            shown = ", ".join(paths[:5]) + (f" and {len(paths) - 5} more" if len(paths) > 5 else "")
+            notes.append(
+                f"{pkg_dir.name}/verification.md: '{title}' passes {', '.join(stale)} but {shown} changed since ({since}); "
+                "rerun the checks, or confirm a later package covers the change"
+            )
 
 
 def _requirement_bodies(spec_text: str) -> dict[str, list[str]]:
@@ -1140,16 +1224,72 @@ def _requirement_bodies(spec_text: str) -> dict[str, list[str]]:
     return bodies
 
 
+def _requirement_changes(before: str, after: str) -> Iterator[tuple[str, str]]:
+    """Yield (REQ, problem) for each requirement whose body differs between two spec.md texts."""
+    old, new = _requirement_bodies(before), _requirement_bodies(after)
+    for req in sorted(old.keys() | new.keys()):
+        if req not in new:
+            yield req, "was removed"
+        elif req not in old:
+            yield req, "was added"
+        elif old[req] != new[req]:
+            yield req, "body differs"
+
+
+_ENTERS_IN_PROGRESS_RE = re.compile(r"(?:->|→|=>|\bto)\s*[`*_]*In-Progress\b", re.IGNORECASE)
+_LEAVES_IN_PROGRESS_RE = re.compile(r"\bIn-Progress[`*_]*\s*(?:->|→|=>|to\b)", re.IGNORECASE)
+
+
+def _approval_entries(spec_text: str) -> set[str]:
+    """Return the first line of each dated history entry that moves the package into In-Progress."""
+    hist = _extract_section(spec_text, "Approvals and lifecycle history")
+    lines = {
+        line.strip()
+        for line in hist.splitlines()
+        if re.match(r"[-*|#]", line) and _has_iso_date(line) and "in-progress" in line.lower()
+    }
+    # Histories that never write the transition as an arrow fall back to any entry naming the status.
+    return {ln for ln in lines if _ENTERS_IN_PROGRESS_RE.search(ln)} or {
+        ln for ln in lines if not _LEAVES_IN_PROGRESS_RE.search(ln)
+    }
+
+
+def _validate_approved_requirements(pkg_dir: Path, spec_text: str, errors: list[str], notes: list[str]) -> None:
+    """Compare REQ/AC bodies with the first commit that holds every current approval entry."""
+    label = f"{pkg_dir.name}/spec.md"
+    approvals = _approval_entries(spec_text)
+    if not approvals:
+        return
+    for sha, approved in _file_history(pkg_dir, "spec.md"):
+        if approvals <= _approval_entries(approved):
+            break
+    else:
+        notes.append(f"{label}: approval check did not run (no commit holds the current In-Progress approval yet)")
+        return
+    # Descoping a deferred requirement removes work that was never approved for implementation.
+    deferred = set(PROVISIONAL_REQ_RE.findall(strip_fenced_code_blocks(approved)))
+    for req, problem in _requirement_changes(approved, spec_text):
+        if problem == "was removed" and req in deferred:
+            continue
+        errors.append(
+            f"{label}: {req} {problem} since approval (commit {sha[:9]}); "
+            "restore it, or return to Planning and record a new approval"
+        )
+
+
 def _validate_frozen_requirements(
     pkg_dir: Path, spec_text: str, first_entered: str, errors: list[str], notes: list[str]
-) -> None:
-    """Compare REQ/AC bodies with the commit that first recorded `First entered In-Testing`."""
+) -> bool:
+    """Compare REQ/AC bodies with the commit that first recorded `First entered In-Testing`.
+
+    Return False when readable history shows the package has not been tested yet.
+    """
     label = f"{pkg_dir.name}/spec.md"
     pattern = r"^[-*][[:space:]]+First entered In-Testing:[[:space:]]*[0-9]{4}-"
     log = _git(pkg_dir, "log", "--topo-order", "--reverse", "--format=%H", "-a", f"-G{pattern}", "--", "spec.md")
     if log is None:
-        notes.append(f"{label}: frozen REQ/AC check did not run (no readable git history)")
-        return
+        notes.append(f"{label}: frozen REQ/AC check did not run, nor did the approval and stale-evidence checks (no readable git history)")
+        return True
     if (_git(pkg_dir, "rev-parse", "--is-shallow-repository") or "").strip() == "true":
         notes.append(f"{label}: frozen REQ/AC check saw only a shallow clone; earlier edits may be missed")
     for sha in log.split():
@@ -1160,24 +1300,16 @@ def _validate_frozen_requirements(
     else:
         if _is_iso_date(first_entered):
             notes.append(f"{label}: frozen REQ/AC check did not run (no commit records 'First entered In-Testing' yet)")
-        return
+        return False
 
     since = f"commit {sha[:9]}"
     if first_entered != frozen_date:
         errors.append(
             f"{label}: First entered In-Testing is '{first_entered}' but was first recorded as {frozen_date} in {since}; never reset it"
         )
-    frozen, current = _requirement_bodies(frozen_text), _requirement_bodies(spec_text)
-    for req in sorted(frozen.keys() | current.keys()):
-        if req not in current:
-            problem = "was removed"
-        elif req not in frozen:
-            problem = "was added"
-        elif frozen[req] != current[req]:
-            problem = "body differs"
-        else:
-            continue
+    for req, problem in _requirement_changes(frozen_text, spec_text):
         errors.append(f"{label}: {req} {problem} since testing began ({since}); restore it and use a linked delta package")
+    return True
 
 
 def _validate_single_package(
@@ -1316,7 +1448,9 @@ def _validate_single_package(
         if status == "Verified" or (single_target and status in {"In-Progress", "In-Testing"}):
             _validate_history(spec_text, status, pkg_id, errors, single_target=single_target)
         if single_target:
-            _validate_frozen_requirements(pkg_dir, spec_text, first_entered, errors, notes)
+            tested = _validate_frozen_requirements(pkg_dir, spec_text, first_entered, errors, notes)
+            if not tested and status in {"In-Progress", "In-Testing", "Verified"}:
+                _validate_approved_requirements(pkg_dir, spec_text, errors, notes)
 
         for doc_name, doc_text in contents.items():
             if doc_name == "spec.md":
@@ -1344,11 +1478,15 @@ def _validate_single_package(
                 allow_unchecked=is_workspace_planning,
             )
         if "verification.md" in contents and not is_workspace_planning:
-            _validate_verification(
+            relied_on = _validate_verification(
                 contents["verification.md"], spec_acs, status, pkg_id, errors, notes,
                 single_target=single_target,
                 committed_runs=_committed_tested_runs(pkg_dir) if single_target else frozenset(),
             )
+            if relied_on and "tasks.md" in contents and pkg_dir.is_relative_to(workspace_root):
+                _note_stale_evidence(pkg_dir, workspace_root, contents["tasks.md"], spec_acs, relied_on, notes)
+        if single_target and status != "Superseded" and all(doc in contents for doc in DERIVED_DOCS):
+            _validate_invariants(contents, pkg_id, errors)
     if check_paths and status != "Superseded":
         _validate_cited_paths(pkg_dir, contents, workspace_root, status, pkg_id, errors)
 

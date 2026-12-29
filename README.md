@@ -29,10 +29,12 @@ python3 <skill-dir>/scripts/validate_specs.py --all docs/specs                  
 | Scope | Checks |
 | --- | --- |
 | Every run | `INDEX.md` sync, ID collisions, links and heading anchors, Gate 1/2 evidence, `AC` coverage, overlapping parallel `Files:` |
-| Single package only | Dated lifecycle entries, task dependencies and cycles, a command and exit code for each passing run, and `REQ`/`AC` text unchanged since testing began |
+| Single package only | Dated lifecycle entries, task dependencies and cycles, a command and exit code for each passing run, every design `INV-k` cited by a task and a planned check, `REQ`/`AC` text unchanged since approval and since testing began, and task `Files:` unchanged since their passing run |
 
 - The frozen-text check compares against the commit that first recorded `First entered In-Testing`, so it needs git history and that field. Commit a package when it enters `In-Testing`.
-- `ERROR:` lines exit `1`. `NOTE:` lines do not fail the run: they report a check that could not run, or an already-committed run with no recorded command or exit code. Do not backfill those; rerun the check.
+- Before testing, the same text is compared with the commit that recorded the current `-> In-Progress` approval. Changing it needs a new dated approval entry.
+- A run's `Files:` are compared with the commit that first recorded the run, so commit the two together. Edits made before that commit cannot be seen.
+- `ERROR:` lines exit `1`. `NOTE:` lines do not fail the run: they report a check that could not run, files that changed after a passing run, or an already-committed run with no recorded command or exit code. Do not backfill those records; rerun the check.
 - When a non-zero exit is the passing result, record it as ``(exit code: `2`, expected)``.
 - `--json` returns `valid`, `errors`, `notes`, and `packages`.
 

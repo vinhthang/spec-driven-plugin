@@ -1349,3 +1349,157 @@ def test_missing_run_record_is_a_note_only_for_committed_history(tmp_path: Path)
     # A recorded failure contradicts the PASS however old it is.
     _commit(ws, _patch(_make_package_files(), verif, "(exit code: `0`)", "(exit code: `1`)"), "nonzero exit")
     _assert_fails(validate_workspace(ws / _PKG), "exit code 1")
+
+
+_APPROVAL = "- 2026-11-18 (`Planning -> In-Progress`): Approved for test.\n"
+_AC2 = "Raises ValueError on negative count."
+
+
+def _new_repo(tmp_path: Path) -> Path:
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    _git(ws, "init", "-q")
+    return ws
+
+
+@pytest.mark.parametrize("stage", ["gate1", "full"])
+@pytest.mark.parametrize("committed", [False, True])
+def test_requirements_edited_after_approval_need_a_new_approval(tmp_path: Path, committed: bool, stage: str) -> None:
+    ws, spec, files = _new_repo(tmp_path), f"{_PKG}/spec.md", _in_progress_files()
+    # Edits before approval are ordinary drafting.
+    _commit(ws, _patch(_patch(files, spec, _APPROVAL, _NO_HISTORY + "\n"), spec, _AC2, "Returns -1."), "draft")
+    _commit(ws, files, "approve")
+    assert validate_workspace(ws / _PKG)["errors"] == validate_workspace(ws / _PKG)["notes"] == []
+
+    edited = _patch(files, spec, _AC2, "Returns 0 on negative count.")
+    save = (lambda f: _commit(ws, f, "edit")) if committed else (lambda f: _write_tree(ws, f))
+    save(edited)
+    _assert_fails(validate_workspace(ws / _PKG, stage=stage), "REQ-001 body differs since approval", "record a new approval")
+    assert validate_workspace(ws, force_all=True)["valid"] is True
+
+    # Progress notes and the later status change are not approvals of the edit.
+    for extra in ("- 2026-11-19 (`In-Progress`): Task 1 done.\n", "- 2026-11-19 (`In-Progress -> Planning`): Paused.\n"):
+        _write_tree(ws, _patch(edited, spec, _APPROVAL, _APPROVAL + extra))
+        _assert_fails(validate_workspace(ws / _PKG, stage=stage), "REQ-001 body differs since approval")
+
+    reapproved = _patch(edited, spec, _APPROVAL, _APPROVAL + "- 2026-11-20 (`Planning -> In-Progress`): Sam approved returning 0.\n")
+    _write_tree(ws, reapproved)
+    res = validate_workspace(ws / _PKG, stage=stage)
+    assert res["errors"] == [] and any("approval check did not run" in n for n in res["notes"])
+    _commit(ws, reapproved, "re-approve")
+    assert validate_workspace(ws / _PKG, stage=stage)["notes"] == []
+    _write_tree(ws, _patch(reapproved, spec, "Returns 0", "Returns 1"))
+    _assert_fails(validate_workspace(ws / _PKG, stage=stage), "REQ-001 body differs since approval")
+
+
+@pytest.mark.parametrize("approval", [_APPROVAL, "- 2026-11-18 — In-Progress: Approved for test.\n"])
+def test_approval_check_covers_entry_to_testing_but_not_tested_packages(tmp_path: Path, approval: str) -> None:
+    ws, spec = _new_repo(tmp_path), f"{_PKG}/spec.md"
+    _commit(ws, _patch(_in_progress_files(), spec, _APPROVAL, approval), "approve")
+    tested = _patch(_make_package_files(), spec, "- 2026-11-18 (`Planning -> In-Testing`): Approved for test.\n", approval + "- 2026-11-19 (`In-Progress -> In-Testing`): Checks pass.\n")
+    _write_tree(ws, tested)
+    assert validate_workspace(ws / _PKG)["errors"] == []
+
+    edited = _patch(tested, spec, _AC2, "Returns 0 on negative count.")
+    _write_tree(ws, edited)
+    _assert_fails(validate_workspace(ws / _PKG), "REQ-001 body differs since approval")
+
+    # Once testing is committed the text is frozen, so this could no longer be fixed.
+    _commit(ws, edited, "enter In-Testing")
+    assert validate_workspace(ws / _PKG)["errors"] == []
+
+
+def test_approval_check_allows_descoping_a_deferred_requirement(tmp_path: Path) -> None:
+    ws, spec, files = _new_repo(tmp_path), f"{_PKG}/spec.md", _in_progress_files()
+    settled = "### REQ-002: Later{}\n\n- Source intent: User.\n- Statement: THE x SHALL y.\n- AC-002-1 — Success: Ok.\n\n## Assumptions"
+    for suffix, blocked in ((" [PROVISIONAL]", False), ("", True)):
+        _commit(ws, _patch(files, spec, "## Assumptions", settled.format(suffix)), f"approve{suffix}")
+        _write_tree(ws, files)
+        # Rewriting the approval entry would move the baseline, so only the requirement changes here.
+        assert any("REQ-002 was removed since approval" in e for e in validate_workspace(ws / _PKG)["errors"]) is blocked
+        _git(ws, "update-ref", "-d", "HEAD")
+
+
+def _evidence_files() -> dict[str, str]:
+    two_tasks = (
+        "## Task 1: First\n\n- [x] Done.\n- Covers: REQ-001 / AC-001-1\n- Files: `src/app.py`, `src/pkg/**/*.py`, `docs/specs/INDEX.md`\n- Dependencies: None\n- Completion evidence: Run 1.\n\n"
+        "## Task 2: Second\n\n- [x] Done.\n- Covers: REQ-001 / AC-001-2\n- Files: `src/other.py`, `tests/test_app.py`\n- Dependencies: None\n- Completion evidence: Run 1.\n"
+    )
+    code = {p: "x = 1\n" for p in ("src/app.py", "src/pkg/a/b.py", "src/other.py", "tests/test_app.py", "src/unrelated.py")}
+    return {**_make_package_files(), f"{_PKG}/tasks.md": _make_tasks_md(two_tasks), **code}
+
+
+@pytest.mark.parametrize("committed", [False, True])
+@pytest.mark.parametrize(
+    "path,acs",
+    [
+        ("src/app.py", "AC-001-1"),
+        ("src/pkg/a/b.py", "AC-001-1"),
+        ("tests/test_app.py", "AC-001-2"),
+        ("src/unrelated.py", None),
+        ("docs/specs/INDEX.md", None),
+    ],
+)
+def test_files_changed_after_the_passing_run_are_noted(tmp_path: Path, path: str, acs: str | None, committed: bool) -> None:
+    ws, files = _new_repo(tmp_path), _evidence_files()
+    _commit(ws, files, "enter In-Testing")
+    assert validate_workspace(ws / _PKG)["notes"] == []
+
+    changed = _append(files, path, "\n")
+    _commit(ws, changed, "later edit") if committed else _write_tree(ws, changed)
+    res = validate_workspace(ws / _PKG)
+    assert res["errors"] == []
+    if acs is None:
+        assert res["notes"] == []
+    else:
+        [note] = res["notes"]
+        assert f"'Run 1 — 2026-11-18' passes {acs} but {path} changed since" in note
+    assert validate_workspace(ws, force_all=True)["notes"] == []
+
+
+def test_stale_evidence_clears_with_a_new_run_and_sees_deletions(tmp_path: Path) -> None:
+    ws, files, verif = _new_repo(tmp_path), _evidence_files(), f"{_PKG}/verification.md"
+    _commit(ws, files, "enter In-Testing")
+    (ws / "src/app.py").unlink()
+    assert any("src/app.py changed since" in n for n in validate_workspace(ws / _PKG)["notes"])
+
+    changed = {**files, "src/app.py": "x = 2\n", "src/other.py": "x = 2\n"}
+    run2 = "### Run 2 — 2026-12-01\n\n- Checked: AC-001-1\n- Command: `pytest -q` (exit code: `0`)\n- Result: AC-001-1 `PASS`\n\n"
+    _commit(ws, _patch(changed, verif, "## Real-world observations", run2 + "## Real-world observations"), "rerun one criterion")
+    [note] = validate_workspace(ws / _PKG)["notes"]
+    assert "'Run 1 — 2026-11-18' passes AC-001-2 but src/other.py changed since" in note
+
+
+@pytest.mark.parametrize(
+    "declared,ids",
+    [
+        ("- INV-1: Never delivered twice.\n- **INV-2** — Order kept.\n", ["INV-1", "INV-2"]),
+        ("| Invariant | Rule |\n| --- | --- |\n| `INV-3` | Order kept. |\n", ["INV-3"]),
+        ("1. INV-4: Order kept.\n\n### INV-5: Bounded\n", ["INV-4", "INV-5"]),
+        ("Unlike the parent's INV-7, order is not kept.\n\n```text\n- INV-8: sample\n```\n", []),
+    ],
+)
+def test_declared_invariants_need_a_task_and_a_planned_check(tmp_path: Path, declared: str, ids: list[str]) -> None:
+    files = _patch(_make_package_files(), f"{_PKG}/design.md", "## Boundaries and recovery", f"{declared}\n## Boundaries and recovery")
+    errs = _check_pkg(tmp_path, "unmapped", files, target_rel=_PKG)["errors"]
+    assert len(errs) == 2 * len(ids)
+    for inv in ids:
+        assert any(f"tasks.md: no task mentions {inv}" in e for e in errs)
+        assert any(f"verification.md: no planned check mentions {inv}" in e for e in errs)
+    assert validate_workspace(tmp_path / "unmapped", force_all=True)["valid"] is True
+
+    if ids:
+        num = [i.split("-")[1] for i in ids]
+        cited = f"INV-{num[0]}..INV-{num[-1]}" if len(ids) > 1 else ids[0]
+        mapped = _patch(files, f"{_PKG}/tasks.md", "- Work: Update", f"- Work: Uphold {cited}. Update")
+        # A run that mentions the invariant is not a plan to check it.
+        in_run = _patch(mapped, f"{_PKG}/verification.md", "- Output excerpt:", f"- Note: {cited}\n- Output excerpt:")
+        _assert_fails(_check_pkg(tmp_path, "run_only", in_run, target_rel=_PKG), f"no planned check mentions {ids[0]}")
+        mapped = _patch(mapped, f"{_PKG}/verification.md", "- Method: Unit test in", f"- Method: {cited}. Unit test in")
+        assert _check_pkg(tmp_path, "mapped", mapped, target_rel=_PKG)["errors"] == []
+
+
+def test_invariant_ids_do_not_match_by_prefix(tmp_path: Path) -> None:
+    files = _patch(_make_package_files(), f"{_PKG}/design.md", "## Boundaries and recovery", "- INV-1: Bounded.\n\n## Boundaries and recovery")
+    files = _patch(files, f"{_PKG}/tasks.md", "- Work: Update", "- Work: Uphold INV-12. Update")
+    _assert_fails(_check_pkg(tmp_path, "prefix", files, target_rel=_PKG), "no task mentions INV-1")
