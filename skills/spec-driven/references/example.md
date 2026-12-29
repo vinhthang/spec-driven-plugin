@@ -120,7 +120,7 @@ Sources: [spec.md](./spec.md), [design.md](./design.md)
 - Dependencies: None
 - Blocked by: None
 - Work: Write failing unit tests in `tests/test_retry.py` for seeded jitter bounds and `ValueError` boundaries, then implement `rng` sampling and guards in `src/worker/retry.py`.
-- Completion evidence: `pytest -q tests/test_retry.py` passed (`4 passed`), recorded in [Run 1](./verification.md#run-1--2026-11-18).
+- Completion evidence: RED: the seeded-jitter tests failed with `TypeError` (unexpected keyword `rng`) and the boundary tests with `DID NOT RAISE ValueError`; GREEN: `pytest -q tests/test_retry.py` passed (`4 passed`), recorded in [Run 1](./verification.md#run-1--2026-11-18).
 
 ## Gate 2: traceability and readiness
 

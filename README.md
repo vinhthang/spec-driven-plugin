@@ -4,7 +4,7 @@ A standalone skill and Google Antigravity plugin for writing, reviewing, and mai
 
 Each feature uses five proportionate documents in `docs/specs/<feature-id>/`: requirements in `spec.md`, architectural rationale in `decisions.md`, an implementation blueprint in `design.md`, traceable work in `tasks.md`, and planned checks plus actual run evidence in `verification.md`. A shared `docs/specs/INDEX.md` catalog tracks status and repository-wide `REQ-NNN` / `ADR-NNN` allocations.
 
-The workflow validates normative requirements and decisions (**Gate 1**) before deriving implementation plans, then verifies acceptance-criterion traceability (**Gate 2**) before execution. It separates implementation bugs (**Case 1**), architecture/design failures (**Case 2**), and requirement changes (**Case 3**), using `First entered In-Testing` to protect tested requirement history via linked deltas. Passing automated checks leads to `In-Testing`; real usage and explicit human confirmation are required for `Verified`.
+The workflow validates normative requirements and decisions (**Gate 1**) before deriving implementation plans, then verifies acceptance-criterion traceability (**Gate 2**) before execution. New or changed behavior is planned test-first, with the observed failure and the passing run both recorded. It separates implementation bugs (**Case 1**), architecture/design failures (**Case 2**), and requirement changes (**Case 3**), using `First entered In-Testing` to protect tested requirement history via linked deltas. Passing automated checks leads to `In-Testing`; real usage and explicit human confirmation are required for `Verified`.
 
 ## Use
 
@@ -16,14 +16,36 @@ Example requests:
 
 Implementation follows explicit human authorization; requesting a specification or review does not authorize code changes.
 
+## Validate
+
+Run from the root of a repository that contains `docs/specs/`, replacing `<skill-dir>` with the installed skill path:
+
+```bash
+python3 <skill-dir>/scripts/validate_specs.py docs/specs/<feature-id> --stage gate1  # spec.md and decisions.md only
+python3 <skill-dir>/scripts/validate_specs.py --check-paths docs/specs/<feature-id>  # full package, plus cited paths on disk
+python3 <skill-dir>/scripts/validate_specs.py --all docs/specs                       # every package
+```
+
+| Scope | Checks |
+| --- | --- |
+| Every run | `INDEX.md` sync, ID collisions, links and heading anchors, Gate 1/2 evidence, `AC` coverage, overlapping parallel `Files:` |
+| Single package only | Dated lifecycle entries, task dependencies and cycles, a command and exit code for each passing run, and `REQ`/`AC` text unchanged since testing began |
+
+- The frozen-text check compares against the commit that first recorded `First entered In-Testing`, so it needs git history and that field. Commit a package when it enters `In-Testing`.
+- `ERROR:` lines exit `1`. `NOTE:` lines do not fail the run: they report a check that could not run, or an already-committed run with no recorded command or exit code. Do not backfill those; rerun the check.
+- When a non-zero exit is the passing result, record it as ``(exit code: `2`, expected)``.
+- `--json` returns `valid`, `errors`, `notes`, and `packages`.
+
+A pass proves structure and records, not that a requirement is right, an approval is genuine, or evidence is meaningful.
+
 ## Layout
 
 - [SKILL.md](skills/spec-driven/SKILL.md): entrypoint covering grounding, authoring, Gates 1 & 2, and read-only package reviews.
 - [templates.md](skills/spec-driven/references/templates.md): `INDEX.md` and five-document templates, `[PROVISIONAL]` stubs, delta patterns, and run-evidence format.
 - [lifecycle.md](skills/spec-driven/references/lifecycle.md): six-state transitions, `First entered In-Testing` routing, delta chains, three defect cases, `[PROVISIONAL]` descoping, and out-of-band drift.
 - [example.md](skills/spec-driven/references/example.md): complete, right-sized 1-requirement calibration example ("one-sitting rule").
-- [antigravity.md](skills/spec-driven/references/antigravity.md): Google Antigravity 2.0 multi-agent orchestration (pragmatic Primary Agent execution vs. `invoke_subagent` / `run_workflow` / `swarm` `Workspace="share"` isolation, `inherit` model default, and zero-duplication Brain Artifact pointers).
-- [validate_specs.py](skills/spec-driven/scripts/validate_specs.py): optional zero-dependency Python 3 stdlib CLI linter for verifying `INDEX.md` sync, package ID collisions (`--all` for full workspace history), `#heading-anchors`, parallel task `Files:` write-sets, non-empty Gate 1/2 evidence, and cited disk paths (`--check-paths`) (read-only, zero lifecycle hooks).
+- [antigravity.md](skills/spec-driven/references/antigravity.md): Google Antigravity 2.0 multi-agent orchestration (pragmatic Primary Agent execution vs. `invoke_subagent` / `run_workflow` / `swarm` `Workspace="share"` isolation, tiered subagent models, Gate 2 / `In-Testing` phase-split handoffs, and zero-duplication Brain Artifact pointers).
+- [validate_specs.py](skills/spec-driven/scripts/validate_specs.py): optional, read-only Python 3 validator with no third-party dependencies (see [Validate](#validate)).
 - [openai.yaml](skills/spec-driven/agents/openai.yaml): OpenAI Codex UI metadata.
 - [c4-spec-driven.md](c4-spec-driven.md): self-contained single-file edition for Gemini Web / Gems (omit the top 4-line YAML frontmatter if pasting directly into a Gem's Instructions box).
 - [spec-driven.md](rules/spec-driven.md) & [plugin.json](plugin.json): Google Antigravity plugin rule and manifest.
@@ -69,3 +91,11 @@ Single-file self-contained editions for Gemini Web / Gems (share the repo or raw
 - **[c4-spec-driven.md](c4-spec-driven.md)** ([raw](https://raw.githubusercontent.com/vinhthang/spec-driven-plugin/main/c4-spec-driven.md)): Author, update, triage, and maintain five-document `docs/specs/<feature-id>/` packages.
 - **[c4-spec-review.md](https://github.com/vinhthang/ai-review-plugin/blob/main/c4-spec-review.md)** ([raw](https://raw.githubusercontent.com/vinhthang/ai-review-plugin/main/c4-spec-review.md)): Companion normative specification & Gate 1 peer reviewer (`ai-review-plugin`).
 - **[c4-design-review.md](https://github.com/vinhthang/ai-review-plugin/blob/main/c4-design-review.md)** ([raw](https://raw.githubusercontent.com/vinhthang/ai-review-plugin/main/c4-design-review.md)): Companion derived design, parallel task DAG, & Gate 2 peer reviewer (`ai-review-plugin`).
+
+## Develop
+
+The test suite needs `pytest` and `git`:
+
+```bash
+python3 -m pytest -q tests
+```
