@@ -187,7 +187,7 @@ Sources: [spec.md](./spec.md), [decisions.md](./decisions.md)
 None.
 ```
 
-For small single-component changes, keep `Interfaces and flow` and `Boundaries and recovery` to one or two concise bullets without repeating `spec.md`. Tag not-yet-created greenfield files with `(new)` (e.g., `` `src/new_mod.py` (new) ``) in `design.md` and `tasks.md` `- Files:` so `validate_specs.py --check-paths` skips missing `(new)` paths in `Planning`/`In-Progress` while enforcing disk existence in `In-Testing`+ (parallel `- Files:` overlap checks still apply). For stateful or concurrent scope only, define `INV-1..N` invariants and a `State × Event -> NextState, Effect` transition matrix under `## Interfaces and flow` covering duplicate delivery, out-of-order events, boundary inputs, and mid-transition crashes.
+For small single-component changes, keep `Interfaces and flow` and `Boundaries and recovery` to one or two concise bullets without repeating `spec.md`. Tag not-yet-created greenfield files with `(new)` (e.g., `` `src/new_mod.py` (new) ``) in `design.md` and `tasks.md` `- Files:` so `validate_specs.py --check-paths` skips missing `(new)` paths in `Planning`/`In-Progress` while enforcing disk existence in `In-Testing`+ (parallel `- Files:` overlap checks still apply). For stateful or concurrent scope only, define `INV-1..N` invariants and a `State × Event -> NextState, Effect` transition matrix under `## Interfaces and flow` covering duplicate delivery, out-of-order events, boundary inputs, and mid-transition crashes. Start each invariant's bullet with its ID (`- INV-1: ...`) and cite that ID in a task and in a planned check's `Method`.
 
 ## `tasks.md`
 
@@ -265,7 +265,7 @@ After running checks, replace `No checks have been executed.` with numbered runs
 - Result: AC-001-1 `PASS`, AC-001-2 `PASS` — <1-line verification note and any remaining limitation>.
 ````
 
-A run that supplies an AC's latest `PASS` must record its `Command` and exit code (`N/A — manual inspection` needs no code). In a `- Commands:` list, give each command its own code or add one `- Exit code:` line for all of them. Runs already committed in a tested package get a `NOTE:` instead of an error; do not backfill them. When a non-zero exit is the passing result, say so: ``(exit code: `2`, expected)``.
+A run that supplies an AC's latest `PASS` must record its `Command` and exit code (`N/A — manual inspection` needs no code). In a `- Commands:` list, give each command its own code or add one `- Exit code:` line for all of them. Runs already committed in a tested package get a `NOTE:` instead of an error; do not backfill them. Commit a run together with the code it tested: the validator notes any `- Files:` that differ from that commit. When a non-zero exit is the passing result, say so: ``(exit code: `2`, expected)``.
 
 Replace the placeholder under `## Real-world observations` with dated entries such as `- <YYYY-MM-DD>: <what was observed, where, and by whom>`. `Verified` requires at least one.
 
