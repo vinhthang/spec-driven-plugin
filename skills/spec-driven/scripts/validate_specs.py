@@ -24,7 +24,9 @@ PROVISIONAL_REQ_RE = re.compile(r"^#{2,6}\s+`?(REQ-\d+)`?\b[^\n]*\[PROVISIONAL\]
 PROVISIONAL_AC_RE = re.compile(r"^[-*]\s+`?(AC-\d+-\d+)`?\b[^\n]*\[PROVISIONAL\]", re.MULTILINE)
 AC_DECL_RE = re.compile(r"^[-*]\s+`?(AC-\d+-\d+)`?\b", re.MULTILINE)
 VERIF_AC_HEADING_RE = re.compile(r"^#{2,6}\s+`?(AC-\d+-\d+)`?\b", re.MULTILINE)
-AC_REF_RE = re.compile(r"\bAC-(\d+)-(\d+)\b(?:`?\s*(?:\.\.|[–—])\s*`?(?:AC-(\d+)-)?(\d+)\b)?")
+# ` — ` also separates prose, so a bare ordinal ends a range only when nothing spaces it from `..` or `–`.
+AC_REF_RE = re.compile(r"\bAC-(\d+)-(\d+)\b(?:`?(?:\s*(?:\.\.|[–—])\s*`?AC-(\d+)-(\d+)|(?:\.\.|–)`?(\d+))\b)?")
+MAX_AC_RANGE = 99
 OUTCOME_RE = re.compile(r"\b(PASS|FAIL|BLOCKED|UNCHECKED)\b")
 REQ_TOKEN_RE = re.compile(r"\bREQ-\d+\b")
 ISO_DATE_RE = re.compile(r"(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)")
@@ -182,7 +184,9 @@ def _expand_ac_refs(text: str) -> list[str]:
     ids: list[str] = []
     for m in AC_REF_RE.finditer(text):
         req_num, first = m.group(1), int(m.group(2))
-        last = int(m.group(4)) if m.group(4) and m.group(3) in (None, req_num) else first
+        last = int(m.group(5) or (m.group(4) if m.group(3) == req_num else first))
+        if last - first > MAX_AC_RANGE:
+            last = first
         ids.extend(f"AC-{req_num}-{n}" for n in range(first, max(first, last) + 1))
         if m.group(3) not in (None, req_num):
             ids.append(f"AC-{m.group(3)}-{m.group(4)}")
@@ -194,15 +198,26 @@ def _parse_result_line(line: str) -> tuple[dict[str, str], str | None]:
 
     An outcome applies to every AC named since the previous outcome, whatever the
     separator or emphasis, so `AC-001-2 — **FAIL**` and `AC-001-1, AC-001-2 PASS` both parse.
+    A spaced dash after an outcome starts a note, which may add an AC that directly
+    precedes its outcome but never changes one already recorded.
     """
     outcomes: dict[str, str] = {}
     unscoped: list[str] = []
     pos = 0
+    in_note = False
     for m in OUTCOME_RE.finditer(line):
-        acs = _expand_ac_refs(line[pos:m.start()])
+        gap = line[pos:m.start()]
+        in_note = in_note or (pos > 0 and re.match(r"[`*_)]*\s+[—–-]+\s", gap) is not None)
         pos = m.end()
+        acs = _expand_ac_refs(gap)
+        if in_note:
+            if acs and re.search(r"-\d+[`*_\s:=(,—–-]*$", gap):
+                for ac in acs:
+                    outcomes.setdefault(ac, m.group(1))
+            continue
         for ac in acs:
-            outcomes[ac] = m.group(1)
+            if outcomes.get(ac, "PASS") == "PASS":
+                outcomes[ac] = m.group(1)
         if not acs and not outcomes:
             unscoped.append(m.group(1))
     if not unscoped:
@@ -540,7 +555,12 @@ def _split_file_tokens(cell: str) -> list[str]:
     if cell.count("`") % 2:
         return cell.split(",")
     # Braces expand on the path only, so commas in a `::Symbol{A, B}` suffix are left alone.
-    cell = re.sub(r"`([^`]+)`", lambda m: ", ".join(f"`{t}`" for t in _expand_braces(m.group(1).split("::", 1)[0])), cell)
+    cell = re.sub(
+        r"`([^`]+)`(\s*\(new\))?",
+        lambda m: ", ".join(f"`{t}`{m.group(2) or ''}" for t in _expand_braces(m.group(1).split("::", 1)[0])),
+        cell,
+        flags=re.IGNORECASE,
+    )
     tokens: list[str] = []
     for part in re.split(r",(?=(?:[^`]*`[^`]*`)*[^`]*$)", cell):
         part = part.strip()
@@ -794,45 +814,66 @@ def _validate_task_parallelism(
 
 # A bare "exit 3" may be command text, so without "code" the number must be backticked or parenthesized.
 _EXIT_CODE_RE = re.compile(
-    r"(?:(?:\bexit\s+(?:code|status)|\(exit)\b\s*[:=]?\s*`?|\bexit(?:ed)?(?:\s+with)?:?\s+`)(-?\d+)(?=([^)\n]*))",
+    r"(?:(?:\bexit\s+(?:code|status)|\(exit)\b\s*[:=]?\s*`?|\bexit(?:ed)?(?:\s+with)?:?\s+`)(-?\d+)",
     re.IGNORECASE,
 )
+# "expected" must qualify the code itself; "expected 200, got 500" is a failure message.
+_EXPECTED_EXIT_RE = re.compile(
+    r"`?\s*[,;(—–-]?\s*(?:as\s+)?expected\b(?!\s*[:=]|\s+\d)(?![^)\n]*\b(?:got|but|received|actual)\b)", re.IGNORECASE
+)
+_EXIT_SPAN_RE = re.compile(r"(?:exit(?:ed)?(?:\s+(?:code|status))?\s*[:=]?\s*)?-?\d+", re.IGNORECASE)
 _MANUAL_COMMAND_RE = re.compile(r"[`\s]*(?:N/?A|manual)(?![\w./-])", re.IGNORECASE)
+
+
+def _exit_code_text(text: str) -> str:
+    """Drop inline code that is command text, keeping spans that only state an exit code."""
+    return re.sub(r"(`+)(?!`)(.*?)(?<!`)\1(?!`)", lambda m: m[0] if _EXIT_SPAN_RE.fullmatch(m[2].strip()) else "", text)
 
 
 def _run_command_problem(block: list[tuple[str, str]]) -> tuple[str, bool] | None:
     """Return (why a run's command record cannot support a PASS, whether it is merely missing), or None."""
-    commands: list[str] = []
-    exit_text: list[str] = []
+    commands: list[tuple[str, str]] = []  # (raw, masked) text of each command and its details
+    shared = ""  # text whose exit code covers every command
     field = ""
-    in_flat_list = False
+    in_list = False
+    item_indent: int | None = None
     for masked, raw in block[1:]:
-        if field == "command" and in_flat_list and re.match(r"^[-*]\s+`", masked):
-            commands.append(raw)
-            exit_text.append(masked)
+        # A bare `- Commands:` header may be followed by nested bullets or by sibling ones.
+        item = re.match(r"^(\s*)(?:[-*]|\d+[.)])\s+(?=`|N/A\b)", masked) if field == "command" and in_list else None
+        if item and (item_indent is None or len(item[1]) <= item_indent):
+            item_indent = len(item[1])
+            commands.append((raw[item.end():], masked[item.end():]))
         elif m := re.match(r"^[-*]\s+([^:]+):(.*)$", masked):
-            # A bare `- Commands:` header may be followed by sibling bullets instead of nested ones.
-            in_flat_list = not m.group(2).strip("* ")
+            in_list = not m.group(2).strip("* ")
+            item_indent = None
             field = m.group(1).strip("* ").lower()
             if re.match(r"commands?\b", field):
                 field = "command"
-                commands.append(m.group(2))
-            if field in {"command", "exit code"}:
-                exit_text.append(masked)
+                commands.append((m.group(2), m.group(2)))
+                shared += f"{m.group(1)}\n"
+            elif field == "exit code":
+                shared += f"{masked}\n"
         elif re.match(r"^(?:[-*]\s|#)", masked):
             field = ""
         elif field == "command":
-            commands[-1] += "\n" + raw
-            exit_text.append(masked)
-    commands = [c for c in commands if c.strip("` \n")]
+            prev_raw, prev_masked = commands[-1]
+            commands[-1] = (f"{prev_raw}\n{raw}", f"{prev_masked}\n{masked}")
+    commands = [c for c in commands if c[0].strip("*` \n")]
     if not commands:
         return "has no '- Command:' entry", True
-    codes = _EXIT_CODE_RE.findall("\n".join(exit_text))
-    for code, trailing in codes:
-        if int(code) != 0 and not re.search(r"\bexpected\b", trailing, re.IGNORECASE):
-            return f"recorded exit code {code}; write '(exit code: `{code}`, expected)' if that is the passing result", False
-    if not codes and not all(_MANUAL_COMMAND_RE.match(c) for c in commands):
-        return "records no exit code for its command", True
+    shared = _exit_code_text(shared)
+    texts = [_exit_code_text(masked) for _, masked in commands]
+    for text in (shared, *texts):
+        for m in _EXIT_CODE_RE.finditer(text):
+            if int(m[1]) != 0 and not _EXPECTED_EXIT_RE.match(text, m.end()):
+                return f"recorded exit code {m[1]}; write '(exit code: `{m[1]}`, expected)' if that is the passing result", False
+    bare = sum(
+        not (_EXIT_CODE_RE.search(text) or _MANUAL_COMMAND_RE.match(raw))
+        for (raw, _), text in zip(commands, texts, strict=True)
+    )
+    if bare and not _EXIT_CODE_RE.search(shared):
+        which = "its command" if len(commands) == 1 else f"{bare} of its {len(commands)} commands"
+        return f"records no exit code for {which}", True
     return None
 
 
@@ -1099,7 +1140,7 @@ def _git(cwd: Path, *args: str) -> str | None:
     try:
         proc = subprocess.run(
             ["git", "-C", str(cwd), *args],
-            env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+            env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -1142,14 +1183,17 @@ def _requirement_bodies(spec_text: str) -> dict[str, list[str]]:
 
 def _validate_frozen_requirements(
     pkg_dir: Path, spec_text: str, first_entered: str, errors: list[str], notes: list[str]
-) -> None:
-    """Compare REQ/AC bodies with the commit that first recorded `First entered In-Testing`."""
+) -> bool:
+    """Compare REQ/AC bodies with the commit that first recorded `First entered In-Testing`.
+
+    Return whether the package counts as tested; without readable history its own date decides.
+    """
     label = f"{pkg_dir.name}/spec.md"
     pattern = r"^[-*][[:space:]]+First entered In-Testing:[[:space:]]*[0-9]{4}-"
     log = _git(pkg_dir, "log", "--topo-order", "--reverse", "--format=%H", "-a", f"-G{pattern}", "--", "spec.md")
     if log is None:
         notes.append(f"{label}: frozen REQ/AC check did not run (no readable git history)")
-        return
+        return _is_iso_date(first_entered)
     if (_git(pkg_dir, "rev-parse", "--is-shallow-repository") or "").strip() == "true":
         notes.append(f"{label}: frozen REQ/AC check saw only a shallow clone; earlier edits may be missed")
     for sha in log.split():
@@ -1160,7 +1204,7 @@ def _validate_frozen_requirements(
     else:
         if _is_iso_date(first_entered):
             notes.append(f"{label}: frozen REQ/AC check did not run (no commit records 'First entered In-Testing' yet)")
-        return
+        return False
 
     since = f"commit {sha[:9]}"
     if first_entered != frozen_date:
@@ -1178,6 +1222,7 @@ def _validate_frozen_requirements(
         else:
             continue
         errors.append(f"{label}: {req} {problem} since testing began ({since}); restore it and use a linked delta package")
+    return True
 
 
 def _validate_single_package(
@@ -1285,13 +1330,13 @@ def _validate_single_package(
                 errors.append(f"{pkg_id}/spec.md: {req} has no declared AC-{req_num}-* acceptance criteria")
 
         first_entered = meta.get("First entered In-Testing", "")
-        # Tested packages have frozen REQ/AC/ADR bodies, so authoring rules apply only before that.
+        # Tested packages have frozen REQ/AC/ADR bodies, so authoring rules apply only until that is committed.
         # Under `--all`, packages that predate the `First entered In-Testing` field are exempt too.
-        if (
-            status in {"Planning", "In-Progress"}
-            and not _is_iso_date(first_entered)
-            and (single_target or "First entered In-Testing" in meta)
-        ):
+        if single_target:
+            tested = _validate_frozen_requirements(pkg_dir, spec_text, first_entered, errors, notes)
+        else:
+            tested = _is_iso_date(first_entered) or "First entered In-Testing" not in meta
+        if not tested and (status in {"Planning", "In-Progress"} or _is_iso_date(first_entered)):
             for req in unique_reqs:
                 req_num = req.split("-", 1)[1]
                 success = f"AC-{req_num}-1"
@@ -1315,8 +1360,6 @@ def _validate_single_package(
                 errors.append(f"{pkg_id}/spec.md: [PROVISIONAL] items cannot remain in {status}")
         if status == "Verified" or (single_target and status in {"In-Progress", "In-Testing"}):
             _validate_history(spec_text, status, pkg_id, errors, single_target=single_target)
-        if single_target:
-            _validate_frozen_requirements(pkg_dir, spec_text, first_entered, errors, notes)
 
         for doc_name, doc_text in contents.items():
             if doc_name == "spec.md":

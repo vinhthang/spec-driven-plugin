@@ -32,8 +32,11 @@ from validate_specs import (
     PROVISIONAL_REQ_RE,
     VALID_STATUSES,
     VERIF_AC_HEADING_RE,
+    _expand_ac_refs,
     _expand_id_cell,
     _parse_file_token,
+    _parse_result_line,
+    _split_file_tokens,
     extract_heading_slugs,
     heading_slug,
     main,
@@ -1204,6 +1207,20 @@ def test_result_lines_scope_and_path_token_forms(tmp_path: Path) -> None:
         ("no_exit_code", "- Command: `pytest -q`\n", "PASS", "records no exit code"),
         ("nonzero", "- Command: `pytest -q` (exit code: `1`)\n", "PASS", "exit code 1"),
         ("unexpected_nonzero", "- Command: `pytest -q` (exit code: `1`, unexpected)\n", "PASS", "exit code 1"),
+        ("expected_after_dash", "- Command: `cli --bad` — exit code: `2` — expected\n", "PASS", None),
+        ("expected_in_parens", "- Commands:\n  - `cli --bad`: exited `2` (expected)\n", "PASS", None),
+        ("assertion_text", "- Commands:\n  - `pytest -q`: exit `1` (AssertionError: expected 200, got 500)\n", "PASS", "exit code 1"),
+        ("assertion_first", "- Command: `pytest -q` (exit code: `1`, expected True but got False)\n", "PASS", "exit code 1"),
+        ("expected_value", "- Command: `pytest -q` (exit code: `1`, expected 200 items)\n", "PASS", "exit code 1"),
+        ("nested_detail", "- Commands:\n  - `pytest -q`: exit `0`\n    - `tests/test_app.py`: 3 passed\n", "PASS", None),
+        ("code_in_header", "- Commands (each exit `0`):\n  - `ruff .`\n  - `pytest -q`\n", "PASS", None),
+        ("expected_for_other", "- Command: `pytest` — exit code: `1`, `cli --bad` — exit code: `2` (expected)\n", "PASS", "exit code 1"),
+        ("one_of_two_nested", "- Commands:\n  - `ruff .`: exit `0`\n  - `pytest -q` (3 passed)\n", "PASS", "records no exit code"),
+        ("one_of_two_flat", "- Commands:\n- `ruff .`: exit `0`\n- `pytest -q` (3 passed)\n", "PASS", "records no exit code"),
+        ("list_with_field", "- Commands:\n  - `ruff .`\n  - `pytest -q`\n- Exit code: `0`\n", "PASS", None),
+        ("list_with_details", "- Commands:\n  - `pytest -q`\n    - exit `0`, 3 passed\n  - N/A — manual inspection\n", "PASS", None),
+        ("code_in_command_text", "- Command: `rg \"exit code 1\" logs/` (exit code: `0`)\n", "PASS", None),
+        ("code_only_in_command_text", "- Command: `rg \"exit code 0\" logs/`\n", "PASS", "records no exit code"),
         ("second_nonzero", "- Command: `ruff .` (exit code: `0`), `pytest -q` (exit code: `1`)\n", "PASS", "exit code 1"),
     ],
 )
@@ -1349,3 +1366,57 @@ def test_missing_run_record_is_a_note_only_for_committed_history(tmp_path: Path)
     # A recorded failure contradicts the PASS however old it is.
     _commit(ws, _patch(_make_package_files(), verif, "(exit code: `0`)", "(exit code: `1`)"), "nonzero exit")
     _assert_fails(validate_workspace(ws / _PKG), "exit code 1")
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("AC-001-1..3", ["AC-001-1", "AC-001-2", "AC-001-3"]),
+        ("AC-001-1–2", ["AC-001-1", "AC-001-2"]),
+        ("`AC-001-1`..`AC-001-2`", ["AC-001-1", "AC-001-2"]),
+        ("AC-001-1 – AC-001-2", ["AC-001-1", "AC-001-2"]),
+        ("AC-001-1 .. AC-002-1", ["AC-001-1", "AC-002-1"]),
+        ("AC-001-1 — 2 cases", ["AC-001-1"]),
+        ("AC-001-1 – 3 retries", ["AC-001-1"]),
+        ("AC-001-1 — 20261230 build", ["AC-001-1"]),
+        ("AC-001-1..20261230", ["AC-001-1"]),
+    ],
+)
+def test_ac_ranges_ignore_prose_numbers(text: str, expected: list[str]) -> None:
+    assert _expand_ac_refs(text) == expected
+
+
+@pytest.mark.parametrize(
+    "line,acs,unscoped",
+    [
+        ("AC-001-1 — 2 assertions PASS", {"AC-001-1": "PASS"}, None),
+        ("AC-001-1 `PASS`, AC-001-2 `FAIL` — AC-001-2 will PASS after fix", {"AC-001-1": "PASS", "AC-001-2": "FAIL"}, None),
+        ("AC-001-1 `PASS` — AC-001-2 will PASS after fix", {"AC-001-1": "PASS"}, None),
+        ("AC-001-1 `PASS` — AC-001-1 FAIL in Run 1 is fixed", {"AC-001-1": "PASS"}, None),
+        ("AC-001-1 PASS — 3 tests; AC-001-2 — **FAIL** — broken", {"AC-001-1": "PASS", "AC-001-2": "FAIL"}, None),
+        ("AC-001-1 `FAIL` (AC-001-1 will PASS after fix)", {"AC-001-1": "FAIL"}, None),
+        ("PASS — earlier FAIL in Run 1 fixed", {}, "PASS"),
+        ("FAIL — will PASS after fix", {}, "FAIL"),
+    ],
+)
+def test_result_notes_do_not_change_outcomes(line: str, acs: dict[str, str], unscoped: str | None) -> None:
+    assert _parse_result_line(line) == (acs, unscoped)
+
+
+def test_new_marker_applies_to_every_brace_alternative() -> None:
+    assert [_parse_file_token(t) for t in _split_file_tokens("`src/{a,b}.py` (new), `src/c.py`")] == [
+        ("src/a.py", True), ("src/b.py", True), ("src/c.py", False)
+    ]
+
+
+def test_authoring_rules_apply_until_testing_is_committed(tmp_path: Path) -> None:
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    _git(ws, "init", "-q")
+    _commit(ws, {"README.md": "x\n"}, "init")
+    files = _patch(_make_package_files(), f"{_PKG}/spec.md", "- Source intent: User request.\n", "")
+    _write_tree(ws, files)
+    _assert_fails(validate_workspace(ws / _PKG), "REQ-001 states no 'Source intent'")
+    # Committed testing history freezes the text, so the gap can no longer be fixed in place.
+    _commit(ws, files, "enter In-Testing")
+    assert validate_workspace(ws / _PKG)["errors"] == []
