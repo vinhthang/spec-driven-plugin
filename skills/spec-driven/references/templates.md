@@ -265,7 +265,7 @@ After running checks, replace `No checks have been executed.` with numbered runs
 - Result: AC-001-1 `PASS`, AC-001-2 `PASS` — <1-line verification note and any remaining limitation>.
 ````
 
-A run that supplies an AC's latest `PASS` must record its `Command` and exit code (`N/A — manual inspection` needs no code). Runs already committed in a tested package get a `NOTE:` instead of an error; do not backfill them. Commit a run together with the code it tested: the validator notes any `- Files:` that differ from that commit. When a non-zero exit is the passing result, say so: `(exit code: `2`, expected)`.
+A run that supplies an AC's latest `PASS` must record its `Command` and exit code (`N/A — manual inspection` needs no code). In a `- Commands:` list, give each command its own code or add one `- Exit code:` line for all of them. Runs already committed in a tested package get a `NOTE:` instead of an error; do not backfill them. Commit a run together with the code it tested: the validator notes any `- Files:` that differ from that commit. When a non-zero exit is the passing result, say so: ``(exit code: `2`, expected)``.
 
 Replace the placeholder under `## Real-world observations` with dated entries such as `- <YYYY-MM-DD>: <what was observed, where, and by whom>`. `Verified` requires at least one.
 

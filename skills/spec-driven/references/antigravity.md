@@ -16,7 +16,7 @@ Execute focused specification work, 1–2 file implementations, config updates, 
 | Pre-fan-out RED contract test locking | Primary Agent (writes & commits failing `AC`/`INV` tests) | `gemini-4-carbon` / active model | `inherit` |
 | 1–2 coupled or sequential tasks (`tasks.md`) | Primary Agent directly (or `invoke_subagent(TypeName="self")` if noisy) | Active model / `inherit` | `inherit` |
 | 2 parallel disjoint tasks (`tasks.md`) | Concurrent `invoke_subagent(TypeName="self")` calls in one turn | `Gemini Hydrogen (High)` / `flash` on locked tests (`inherit` for stateful/security) | `share` |
-| 3+ disjoint tasks or staged fan-out/fan-in | `run_workflow` (`phase`, `parallel`, `pipeline`, `agent`) | `Gemini Hydrogen (High)` / `flash` on locked tests (`inherit` for stateful/security) | `share` (authors), `inherit` (readers) |
+| 3+ disjoint tasks or staged fan-out/fan-in | `run_workflow` (`phase`, `parallel`, `pipeline`, `agent`) | `flash` on locked tests (`inherit` for stateful/security); `agent(model=...)` takes only tier aliases | `share` (authors), `inherit` (readers) |
 | Explicit `/swarm` peer session (user-invoked only) | Native `swarm` (`swarm_pane` + `swarm`, `post_message`, `read_board`, `swarm_wait`) | Omit `model` (inherits coordinator) | `share` (authors), `inherit` (`@verifier`) |
 | Post-`In-Testing` diff audit (`>=4` files or `>150k` ctx) | `invoke_subagent(TypeName="diff-auditor", Model="Gemini Hydrogen (High)")` or Phase C thread | `Gemini Hydrogen (High)` | `inherit` (read-only) |
 | Integration verify & friction reflection (`Run 2+`) | Primary Agent (diff-audits locked tests, runs suite, distills gotchas) | `gemini-4-carbon` / active model | `inherit` |
@@ -62,7 +62,7 @@ results = await parallel(
         },
         role=f"Implement {t['id']}",
         workspace="share",
-        model="Gemini Hydrogen (High)",  # Or "flash" on simple leaf slices; omit only on subtle stateful slices.
+        model="flash",  # Tier alias, not a display name; omit on subtle stateful slices to inherit the active model.
     ),
 )
 for r in results:
@@ -87,7 +87,7 @@ Chaining `Ground -> Gate 1 -> Gate 2 -> Execute -> Review` inside one long threa
   2. **`/goal` autonomous execution** never pauses for mid-run human thread handoffs—instead, keep the `/goal` coordinator lean through `In-Testing` by delegating pre-Gate-1 discovery (`invoke_subagent(TypeName="research", Model="flash")`), `3+`-task coding slices (`Workspace="share"` subagents or `run_workflow`), and `>=4`-file diff audits (`invoke_subagent(TypeName="diff-auditor", Model="Gemini Hydrogen (High)")`).
 - **Gate 2 handoff gate (`ask_question`):** When `exit_plan_mode` Plan Mode is active, complete `exit_plan_mode` with `"(Recommended) Proceed"` first. Otherwise, once Gate 2 passes on a multi-task package, present four choices:
   1. `(Recommended) Approve & print 6-line Phase B starter prompt (fresh Antigravity tab / Codex / Claude)` — record approval under `## Approvals and lifecycle history` and update `Status: Planning -> In-Progress` in both `spec.md` and `docs/specs/INDEX.md`, emit the Phase B starter prompt below, and end Phase A.
-  2. `Approve & auto-spawn Phase B thread in Antigravity (ConversationService, model="pro")` — record approval and `Status: In-Progress` in `spec.md` + `docs/specs/INDEX.md` first, then POST `http://$ANTIGRAVITY_LS_ADDRESS/product.v1.ConversationService/CreateConversation` passing `"projectId": "$ANTIGRAVITY_PROJECT_ID"` (when non-empty) and `"model": "pro"` (never omit `model`, which defaults to `"flash"`). If `$ANTIGRAVITY_LS_ADDRESS` is unavailable or localhost HTTP is sandbox-blocked, fall back immediately without retrying to printing the 6-line starter prompt; otherwise print `` `[Phase B: <feature-id>](conversation://<id>)` `` and end Phase A.
+  2. `Approve & auto-spawn Phase B thread in Antigravity (ConversationService, model="pro")` — record approval and `Status: In-Progress` in `spec.md` + `docs/specs/INDEX.md` first, then follow the built-in `conversations` skill to POST `http://$ANTIGRAVITY_LS_ADDRESS/product.v1.ConversationService/CreateConversation` with the Connect and CSRF headers it specifies, passing the Phase B starter below as `"prompt": [{"text": "..."}]` (without it the new thread starts empty and idle), `"projectId": "$ANTIGRAVITY_PROJECT_ID"` (when non-empty) and `"model": "pro"` (never omit `model`, which defaults to `"flash"`). If `$ANTIGRAVITY_LS_ADDRESS` is unavailable or localhost HTTP is sandbox-blocked, fall back immediately without retrying to printing the 6-line starter prompt; otherwise print `` `[Phase B: <feature-id>](conversation://<id>)` `` and end Phase A.
   3. `Approve & execute inline in this thread (small <=2-file / <120k-token scope only)`
   4. `Keep in Planning (do not authorize implementation yet)` — leave `Status: Planning` untouched and end Phase A.
 - **Phase B cold-start & 1-package cap:** Cap each Phase B thread to **1 spec package**. Read `docs/specs/<feature-id>/{spec,design,tasks,verification}.md` and `docs/specs/INDEX.md` (plus `decisions.md` only when a Gate 2 row links an `ADR-NNN`; skip `templates.md`, `example.md`, and `reviews/*.json`). Run `1–2` coupled tasks inline; for `3+` tasks, commit failing `AC`/`INV` RED contract tests first and delegate slices to `Workspace="share"` subagents or `run_workflow` so edit/test churn stays in disposable worker contexts.
@@ -97,7 +97,7 @@ Chaining `Ground -> Gate 1 -> Gate 2 -> Execute -> Review` inside one long threa
 # Phase B Starter (Execute 1 Approved Package — Status: In-Progress)
 Execute authorized spec package docs/specs/<feature-id>/ (1 package cap for this thread).
 Read ONLY docs/specs/<feature-id>/{spec,design,tasks,verification}.md and docs/specs/INDEX.md (plus decisions.md only if Gate 2 cites an ADR-NNN; skip templates.md, example.md, reviews/).
-Lock failing AC/INV RED contract tests first; run 1-2 coupled tasks inline or delegate 3+ slices via Workspace="share" / run_workflow (Gemini Hydrogen (High) or flash on locked tests).
+Lock failing AC/INV RED contract tests first; run 1-2 coupled tasks inline or delegate 3+ slices via Workspace="share" / run_workflow (model="flash" on locked tests).
 Append real Run N output in verification.md, run validate_specs.py --check-paths, transition spec.md + INDEX.md to In-Testing, and stop for Phase C review.
 
 # Phase C Starter (Fresh Read-Only Review — Status: In-Testing)
