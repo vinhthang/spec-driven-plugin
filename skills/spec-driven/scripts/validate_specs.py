@@ -1038,17 +1038,19 @@ def _validate_verification(
 
 
 _INV_DECL_RE = re.compile(r"^\s*(?:[-*]\s+|\d+[.)]\s+|\|\s*|#{2,6}\s+)[`*_]*INV-(\d+)\b", re.MULTILINE)
-_INV_REF_RE = re.compile(r"\bINV-(\d+)\b(?:`?\s*(?:\.\.|–)\s*`?(?:INV-)?(\d+)\b)?")
+_INV_REF_RE = re.compile(r"\bINV-(\d+)\b(?:`?(?:\s*(?:\.\.|[–—])\s*`?INV-(\d+)|(?:\.\.|–)`?(\d+))\b)?")
 
 
 def _validate_invariants(contents: dict[str, str], pkg_label: str, errors: list[str]) -> None:
     """Require each `INV-k` that opens a design.md bullet, row, or heading to reach a task and a planned check."""
     declared = dict.fromkeys(int(n) for n in _INV_DECL_RE.findall(strip_fenced_code_blocks(contents["design.md"])))
+    sections = re.split(r"^(?=## )", strip_fenced_code_blocks(contents["tasks.md"]), flags=re.MULTILINE)
+    task_text = "".join(sec for sec in sections if re.match(r"## Task\b", sec))
     for doc, text, what in (
-        ("tasks.md", strip_fenced_code_blocks(contents["tasks.md"]), "task"),
+        ("tasks.md", task_text, "task"),
         ("verification.md", _extract_section(contents["verification.md"], "Planned checks"), "planned check"),
     ):
-        cited = [(int(a), int(b or a)) for a, b in _INV_REF_RE.findall(text)]
+        cited = [(int(a), max(int(a), int(b or c or a))) for a, b, c in _INV_REF_RE.findall(text)]
         for num in declared:
             if not any(first <= num <= last for first, last in cited):
                 errors.append(f"{pkg_label}/{doc}: no {what} mentions INV-{num} declared in design.md")
@@ -1209,6 +1211,8 @@ def _note_stale_evidence(
             break
 
     specs_rel = pkg_dir.parent.relative_to(workspace_root).as_posix()
+    # A repository may keep its packages at the root, where only this package and the catalog are known specs.
+    spec_paths = (f"{pkg_dir.name}/", "INDEX.md") if specs_rel == "." else (f"{specs_rel}/",)
     files_by_ac: dict[str, set[str]] = {}
     for _, fields in _parse_task_blocks(tasks_text):
         files: set[str] = set()
@@ -1229,7 +1233,7 @@ def _note_stale_evidence(
             notes.append(f"{pkg_dir.name}/verification.md: stale-evidence check did not run for '{title}' (cannot diff {since})")
             continue
         # Specification files change with every status update, so they never make a run stale.
-        changed = [f for f in diff.split("\0") if f and not f.startswith(f"{specs_rel}/")]
+        changed = [f for f in diff.split("\0") if f and not f.startswith(spec_paths)]
         stale = {ac: hits for ac in acs if (hits := {f for f in changed if any(_paths_overlap(p, f) for p in files_by_ac.get(ac, ()))})}
         if stale:
             paths = sorted(set().union(*stale.values()))
@@ -1281,28 +1285,38 @@ _ENTERS_IN_PROGRESS_RE = re.compile(r"(?:->|→|=>|\bto)\s*[`*_]*In-Progress\b",
 _LEAVES_IN_PROGRESS_RE = re.compile(r"\bIn-Progress[`*_]*\s*(?:->|→|=>|to\b)", re.IGNORECASE)
 
 
-def _approval_entries(spec_text: str) -> set[str]:
-    """Return the first line of each dated history entry that moves the package into In-Progress."""
+_APPROVES_RE = re.compile(r"\b(?:approv|authori[sz])", re.IGNORECASE)
+_WITHHOLDS_RE = re.compile(r"\b(?:not|never|without|pending|awaiting|needs?)\b[^.;,]*\b(?:approv|authori[sz])", re.IGNORECASE)
+
+
+def _approval_count(spec_text: str) -> int:
+    """Count dated history entries that move the package into In-Progress or approve work under that status."""
     hist = _extract_section(spec_text, "Approvals and lifecycle history")
-    lines = {
-        line.strip()
-        for line in hist.splitlines()
-        if re.match(r"[-*|#]", line) and _has_iso_date(line) and "in-progress" in line.lower()
-    }
-    # Histories that never write the transition as an arrow fall back to any entry naming the status.
-    return {ln for ln in lines if _ENTERS_IN_PROGRESS_RE.search(ln)} or {
-        ln for ln in lines if not _LEAVES_IN_PROGRESS_RE.search(ln)
-    }
+    return sum(
+        _has_iso_date(entry)
+        and "in-progress" in entry.lower()
+        and (
+            _ENTERS_IN_PROGRESS_RE.search(entry) is not None
+            or bool(_APPROVES_RE.search(entry) and not _WITHHOLDS_RE.search(entry) and not _LEAVES_IN_PROGRESS_RE.search(entry))
+        )
+        for entry in re.split(r"^(?=[-*|#])", hist, flags=re.MULTILINE)
+    )
 
 
 def _validate_approved_requirements(pkg_dir: Path, spec_text: str, errors: list[str], notes: list[str]) -> None:
-    """Compare REQ/AC bodies with the first commit that holds every current approval entry."""
+    """Compare REQ/AC bodies with the first commit that records as many approvals as spec.md does now.
+
+    Counting, rather than matching text, keeps a reworded old entry from passing as a new approval.
+    """
     label = f"{pkg_dir.name}/spec.md"
-    approvals = _approval_entries(spec_text)
-    if not approvals or _git(pkg_dir, "rev-parse", "HEAD") is None:
+    if _git(pkg_dir, "rev-parse", "HEAD") is None:
+        return
+    approvals = _approval_count(spec_text)
+    if not approvals:
+        notes.append(f"{label}: approval check did not run (history has no dated '-> In-Progress' entry)")
         return
     for sha, approved in _file_history(pkg_dir, "spec.md"):
-        if approvals <= _approval_entries(approved):
+        if _approval_count(approved) >= approvals:
             break
     else:
         notes.append(f"{label}: approval check did not run (no commit holds the current In-Progress approval yet)")
@@ -1314,7 +1328,7 @@ def _validate_approved_requirements(pkg_dir: Path, spec_text: str, errors: list[
             continue
         errors.append(
             f"{label}: {req} {problem} since approval (commit {sha[:9]}); "
-            "restore it, or return to Planning and record a new approval"
+            "restore it, or return to Planning and record a new approval as a further dated 'Planning -> In-Progress' entry"
         )
 
 

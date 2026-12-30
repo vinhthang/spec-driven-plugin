@@ -1574,3 +1574,80 @@ def test_authoring_rules_apply_until_testing_is_committed(tmp_path: Path) -> Non
     # Committed testing history freezes the text, so the gap can no longer be fixed in place.
     _commit(ws, files, "enter In-Testing")
     assert validate_workspace(ws / _PKG)["errors"] == []
+
+
+_PLAIN_APPROVAL = "- 2026-11-18 — In-Progress: Approved for test.\n"
+_PAUSED = "- 2026-11-18 (`In-Progress -> Planning`): Reworking AC-001-2.\n"
+_WRAPPED = "- 2026-11-18 (`Planning -> In-Progress`):\n  Sam approved {}.\n"
+
+
+@pytest.mark.parametrize(
+    "first,added,approves",
+    [
+        (_PLAIN_APPROVAL, "- 2026-11-19 (`In-Progress`): Task 1 done.\n", False),
+        (_PLAIN_APPROVAL, "- 2026-11-19 — In-Progress: Owner has not approved the edit.\n", False),
+        (_PLAIN_APPROVAL, "- 2026-11-19 — In-Progress: Sam authorized the edit.\n", True),
+        (_APPROVAL, "- 2026-11-20 — In-Progress: Sam approved the edit.\n", True),
+        (_APPROVAL, _PAUSED + _APPROVAL, True),
+        (_APPROVAL, "- 2026-11-20 (`Planning -> In-Progress`): Sam said go ahead.\n", True),
+        (_APPROVAL, "- 2026-11-20 (`In-Progress -> Planning`): Sam approved pausing.\n", False),
+        (_WRAPPED.format("the draft"), _PAUSED + _WRAPPED.format("the edit"), True),
+        ("- 2026-11-18:\n  `Planning -> In-Progress`, approved.\n", _APPROVAL, True),
+    ],
+)
+def test_only_a_further_approval_covers_an_edit(tmp_path: Path, first: str, added: str, approves: bool) -> None:
+    ws, spec = _new_repo(tmp_path), f"{_PKG}/spec.md"
+    base = _patch(_in_progress_files(), spec, _APPROVAL, first)
+    _commit(ws, base, "approve")
+    edited = _patch(base, spec, _AC2, "Returns 0 on negative count.")
+    _commit(ws, edited, "edit")
+    _assert_fails(validate_workspace(ws / _PKG), "REQ-001 body differs since approval")
+    _commit(ws, _patch(edited, spec, first, first + added), "history entry")
+    assert validate_workspace(ws / _PKG)["valid"] is approves
+
+
+def test_rewording_an_approval_does_not_cover_an_edit(tmp_path: Path) -> None:
+    ws, spec, files = _new_repo(tmp_path), f"{_PKG}/spec.md", _in_progress_files()
+    _commit(ws, files, "approve")
+    edited = _patch(files, spec, _AC2, "Returns 0 on negative count.")
+    _commit(ws, _patch(edited, spec, "Approved for test.", "Approved, including AC-001-2."), "reword")
+    _assert_fails(validate_workspace(ws / _PKG), "REQ-001 body differs since approval")
+
+
+@pytest.mark.parametrize(
+    "cited,covered",
+    [
+        ("`INV-2` – 1 retry max", {2}),
+        ("INV-1 – 3 retries", {1}),
+        ("INV-1 — 3 retries", {1}),
+        ("INV-1..3", {1, 2, 3}),
+        ("`INV-1`..`INV-3`", {1, 2, 3}),
+        ("INV-2 – INV-3", {2, 3}),
+        ("INV-1–2", {1, 2}),
+        ("INV-3..1", {3}),
+    ],
+)
+def test_invariant_ranges_ignore_prose_numbers(tmp_path: Path, cited: str, covered: set[int]) -> None:
+    files = _patch(_make_package_files(), f"{_PKG}/design.md", "## Boundaries and recovery", "- INV-1: A.\n- INV-2: B.\n- INV-3: C.\n\n## Boundaries and recovery")
+    files = _patch(files, f"{_PKG}/tasks.md", "- Work: Update", f"- Work: Uphold {cited}. Update")
+    errs = _check_pkg(tmp_path, "inv", files, target_rel=_PKG)["errors"]
+    assert {n for n in (1, 2, 3) if not any(f"no task mentions INV-{n} " in e for e in errs)} == covered
+
+
+def test_gate2_mention_of_an_invariant_is_not_a_task(tmp_path: Path) -> None:
+    files = _patch(_make_package_files(), f"{_PKG}/design.md", "## Boundaries and recovery", "- INV-1: A.\n\n## Boundaries and recovery")
+    files = _patch(files, f"{_PKG}/tasks.md", "PASS — verified mapping", "PASS — covers INV-1")
+    _assert_fails(_check_pkg(tmp_path, "gate2", files, target_rel=_PKG), "no task mentions INV-1")
+
+
+def test_stale_evidence_ignores_spec_files_when_specs_are_the_repo_root(tmp_path: Path) -> None:
+    ws = _new_repo(tmp_path)
+    files = {k.removeprefix("docs/specs/"): v for k, v in _evidence_files().items()}
+    name = _PKG.rsplit("/", 1)[-1]
+    files = _patch(files, f"{name}/tasks.md", "`docs/specs/INDEX.md`", f"`INDEX.md`, `{name}/design.md`")
+    _commit(ws, files, "enter In-Testing")
+    changed = _append(_append(files, "INDEX.md", "\n"), f"{name}/design.md", "\n")
+    _write_tree(ws, changed)
+    assert validate_workspace(ws / name)["notes"] == []
+    _write_tree(ws, _append(changed, "src/app.py", "\n"))
+    assert any("src/app.py changed since" in n for n in validate_workspace(ws / name)["notes"])
