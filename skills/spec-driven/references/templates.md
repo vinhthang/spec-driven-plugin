@@ -55,9 +55,10 @@ None.
 No approval or lifecycle transition has been recorded yet.
 ```
 
+- **`Statement` form:** The event form above is one option. Use the EARS form that fits, including plain `THE <system> SHALL <behavior>` for something always true (see [SKILL.md](../SKILL.md)).
 - **`Related specifications` values:** Use `None`, or label status and direction explicitly: `Proposed: Changes [<parent-id>](../<parent-id>/spec.md)`, `Implemented: Changes [<parent-id>](../<parent-id>/spec.md)`, `Proposed: Replaces [<prior-id>](../<prior-id>/spec.md)`, or `Replaced by [<new-id>](../<new-id>/spec.md)`.
 - **`Assumptions and owner-deferred questions`:** Record ordinary reversible assumptions here, plus package-wide open questions or cross-links to `[PROVISIONAL]` requirements (`See REQ-001 [PROVISIONAL]`).
-- **`Approvals and lifecycle history`:** Append dated entries recording `previous -> new status`, reason, and run link or the user's actual approval wording and covered scope. Set `First entered In-Testing` once (`YYYY-MM-DD`) upon first entry; never reset it. Use `Unknown` for imported packages with unclear testing history until clarified.
+- **`Approvals and lifecycle history`:** Append dated entries recording `previous -> new status` (the validator requires a dated entry naming the current status from `In-Progress` onward), reason, and run link or the user's actual approval wording and covered scope. Set `First entered In-Testing` once (`YYYY-MM-DD`) upon first entry; never reset it. Use `Unknown` for imported packages with unclear testing history until clarified.
 
 ### Owner-deferred requirement pattern
 
@@ -202,7 +203,7 @@ Sources: [spec.md](./spec.md), [design.md](./design.md)
 - Files: <owned paths or symbols>
 - Dependencies: None
 - Blocked by: None
-- Work: <Actionable change and validation; failing reproducer first for bugs when feasible.>
+- Work: <Actionable change and validation; failing test first for new or changed behavior, or why that is not feasible.>
 - Completion evidence: Not executed.
 
 ## Gate 2: traceability and readiness
@@ -216,7 +217,7 @@ Sources: [spec.md](./spec.md), [design.md](./design.md)
 - Reference and catalog consistency: UNCHECKED
 ```
 
-Update heading anchors to match actual titles. Tasks with `Dependencies: None` and strictly disjoint `Files` write-sets may execute concurrently in isolated multi-agent workspaces; tasks with overlapping `Files` must serialize. Use one Gate 2 row per `AC`; a task may cover several criteria, and multiple tasks may appear in one row. `PASS` validates plan completeness, not code execution. Use `BLOCKED` for `[PROVISIONAL]` scope and `FAIL` for missing/broken coverage. Check off `- [x]` and fill `Completion evidence:` only after work and checks succeed.
+Update heading anchors to match actual titles. Tasks with `Dependencies: None` and strictly disjoint `Files` write-sets may execute concurrently in isolated multi-agent workspaces; tasks with overlapping `Files` must serialize. Use one Gate 2 row per `AC`; a task may cover several criteria, and multiple tasks may appear in one row. `PASS` validates plan completeness, not code execution. Use `BLOCKED` for `[PROVISIONAL]` scope and `FAIL` for missing/broken coverage. Check off `- [x]` and fill `Completion evidence:` only after work and checks succeed, in the form `RED: <test> failed with <expected failure>; GREEN: [Run 1](./verification.md#run-1--yyyy-mm-dd)`. For refactors and work without a feasible failing test, replace the RED part with the reason.
 
 ## `verification.md`
 
@@ -263,5 +264,9 @@ After running checks, replace `No checks have been executed.` with numbered runs
   ```
 - Result: AC-001-1 `PASS`, AC-001-2 `PASS` — <1-line verification note and any remaining limitation>.
 ````
+
+A run that supplies an AC's latest `PASS` must record its `Command` and exit code (`N/A — manual inspection` needs no code). In a `- Commands:` list, give each command its own code or add one `- Exit code:` line for all of them. Runs already committed in a tested package get a `NOTE:` instead of an error; do not backfill them. When a non-zero exit is the passing result, say so: ``(exit code: `2`, expected)``.
+
+Replace the placeholder under `## Real-world observations` with dated entries such as `- <YYYY-MM-DD>: <what was observed, where, and by whom>`. `Verified` requires at least one.
 
 Human sign-off belongs in `spec.md` (`## Approvals and lifecycle history`) linking to `## Real-world observations`.

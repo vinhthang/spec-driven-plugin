@@ -5,9 +5,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import posixpath
 import re
+import subprocess
 import sys
+from datetime import date
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
@@ -21,11 +24,17 @@ PROVISIONAL_REQ_RE = re.compile(r"^#{2,6}\s+`?(REQ-\d+)`?\b[^\n]*\[PROVISIONAL\]
 PROVISIONAL_AC_RE = re.compile(r"^[-*]\s+`?(AC-\d+-\d+)`?\b[^\n]*\[PROVISIONAL\]", re.MULTILINE)
 AC_DECL_RE = re.compile(r"^[-*]\s+`?(AC-\d+-\d+)`?\b", re.MULTILINE)
 VERIF_AC_HEADING_RE = re.compile(r"^#{2,6}\s+`?(AC-\d+-\d+)`?\b", re.MULTILINE)
+# ` — ` also separates prose, so a bare ordinal ends a range only when nothing spaces it from `..` or `–`.
+AC_REF_RE = re.compile(r"\bAC-(\d+)-(\d+)\b(?:`?(?:\s*(?:\.\.|[–—])\s*`?AC-(\d+)-(\d+)|(?:\.\.|–)`?(\d+))\b)?")
+MAX_AC_RANGE = 99
+OUTCOME_RE = re.compile(r"\b(PASS|FAIL|BLOCKED|UNCHECKED)\b")
 REQ_TOKEN_RE = re.compile(r"\bREQ-\d+\b")
-DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+ISO_DATE_RE = re.compile(r"(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)")
 HEADING_RE = re.compile(r"^#{1,6}\s+(.+?)\s*#*\s*$")
 LINK_RE = re.compile(r"(?<!!)\[([^\]]*)\]\(((?:[^()\s]|\([^()\s]*\))+)(?:\s+\"[^\"]*\")?\)")
 PLACEHOLDER_RE = re.compile(r"<(?!https?://|mailto:)([^\s<>\n](?:[^<>\n]*[^\s<>\n])?)>")
+# `<200ms, rps>` inside `p99<200ms, rps>500` is two comparisons; `<1-line note>` is still a placeholder.
+COMPARISON_RE = re.compile(r"^=?\s*[-+]?\d[\d.,]*(?![\d.,]|-[A-Za-z]).+")
 TODO_RE = re.compile(r"\b(TODO|TBD|FIXME)\b")
 FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
@@ -35,6 +44,20 @@ SAFE_HTML_TAGS = {
     "img", "blockquote", "pre", "dl", "dt", "dd", "section", "sup", "sub",
     "br", "hr", "details", "summary", "kbd", "em", "strong", "code", "a", "p",
 }
+
+
+def _is_iso_date(value: str) -> bool:
+    if not ISO_DATE_RE.fullmatch(value):
+        return False
+    try:
+        date.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
+
+
+def _has_iso_date(text: str) -> bool:
+    return any(_is_iso_date(token) for token in ISO_DATE_RE.findall(text))
 
 
 def _read_utf8(path: Path, label: str, errors: list[str]) -> str | None:
@@ -98,6 +121,11 @@ def extract_heading_slugs(text: str) -> set[str]:
     return seen
 
 
+def _masked_lines(text: str) -> list[tuple[str, str]]:
+    """Pair each line with a copy that is blank inside fenced code, for finding structure safely."""
+    return list(zip(strip_fenced_code_blocks(text).splitlines(), text.splitlines()))
+
+
 def _extract_section(text: str, heading_prefix: str) -> str:
     """Return body under `## <heading_prefix>...` up to the next `## ` heading."""
     lines = strip_fenced_code_blocks(text).splitlines()
@@ -145,10 +173,75 @@ def _expand_id_cell(cell: str, prefix: str) -> set[str]:
     ids = set(re.findall(rf"\b{prefix}-\d+\b", normalized))
     for m in re.finditer(rf"\b{prefix}-(\d+)\s*(?:\.\.|[–—])\s*{prefix}-(\d+)\b", normalized):
         start_s, end_s = m.group(1), m.group(2)
-        width = max(len(start_s), len(end_s), 3)
+        width = len(start_s)
         for num in range(int(start_s), int(end_s) + 1):
             ids.add(f"{prefix}-{num:0{width}d}")
     return ids
+
+
+def _expand_ac_refs(text: str) -> list[str]:
+    """Return AC IDs in text, expanding `AC-001-1..AC-001-3` and `AC-001-1..3` ranges."""
+    ids: list[str] = []
+    for m in AC_REF_RE.finditer(text):
+        req_num, first = m.group(1), int(m.group(2))
+        last = int(m.group(5) or (m.group(4) if m.group(3) == req_num else first))
+        if last - first > MAX_AC_RANGE:
+            last = first
+        ids.extend(f"AC-{req_num}-{n}" for n in range(first, max(first, last) + 1))
+        if m.group(3) not in (None, req_num):
+            ids.append(f"AC-{m.group(3)}-{m.group(4)}")
+    return ids
+
+
+def _parse_result_line(line: str) -> tuple[dict[str, str], str | None]:
+    """Return (outcomes by AC, unscoped outcome) for one `- Result:` line.
+
+    An outcome applies to every AC named since the previous outcome, whatever the
+    separator or emphasis, so `AC-001-2 — **FAIL**` and `AC-001-1, AC-001-2 PASS` both parse.
+    A spaced dash after an outcome starts a note, which may add an AC that directly
+    precedes its outcome but never changes one already recorded.
+    """
+    outcomes: dict[str, str] = {}
+    unscoped: list[str] = []
+    pos = 0
+    in_note = False
+    for m in OUTCOME_RE.finditer(line):
+        gap = line[pos:m.start()]
+        in_note = in_note or (pos > 0 and re.match(r"[`*_)]*\s+[—–-]+\s", gap) is not None)
+        pos = m.end()
+        acs = _expand_ac_refs(gap)
+        if in_note:
+            if acs and re.search(r"-\d+[`*_\s:=(,—–-]*$", gap):
+                for ac in acs:
+                    outcomes.setdefault(ac, m.group(1))
+            continue
+        for ac in acs:
+            if outcomes.get(ac, "PASS") == "PASS":
+                outcomes[ac] = m.group(1)
+        if not acs and not outcomes:
+            unscoped.append(m.group(1))
+    if not unscoped:
+        return outcomes, None
+    return outcomes, "PASS" if set(unscoped) == {"PASS"} else "FAIL"
+
+
+def _acs_in_scope(text: str, spec_acs: list[str]) -> set[str]:
+    """Return ACs named in text; a REQ listed without any of its ACs stands for all of them."""
+    acs = set(_expand_ac_refs(text))
+    explicit_reqs = {ac.split("-")[1] for ac in acs}
+    for req in _expand_id_cell(text, "REQ"):
+        num = req.split("-", 1)[1]
+        if num not in explicit_reqs:
+            acs.update(ac for ac in spec_acs if ac.split("-")[1] == num)
+    return acs
+
+
+def _checked_scope(block: str, spec_acs: list[str]) -> set[str] | None:
+    """Return ACs a run's `- Checked:` line covers, or None when it names no IDs."""
+    m = re.search(r"^[-*]\s+Checked:\s*(.+)$", block, re.MULTILINE)
+    if not m:
+        return None
+    return _acs_in_scope(m.group(1), spec_acs) or None
 
 
 def _parse_metadata_fields(spec_text: str) -> dict[str, str]:
@@ -164,6 +257,8 @@ def _check_prose_hygiene(label: str, text: str, errors: list[str]) -> None:
     prose = strip_inline_code(HTML_COMMENT_RE.sub("", strip_fenced_code_blocks(text)), "")
     for m in PLACEHOLDER_RE.finditer(prose):
         inner = m.group(1).strip()
+        if COMPARISON_RE.match(inner):
+            continue
         tag_m = HTML_TAG_RE.match(inner)
         if tag_m and tag_m.group(1).lower() in SAFE_HTML_TAGS:
             continue
@@ -342,6 +437,15 @@ def _validate_gate2_and_tasks(
                     errors.append(
                         f"{pkg_label}/tasks.md: Gate 2 row '{ac_id}' missing '{col_name}' traceability entry"
                     )
+        if len(row) == 7:
+            linked = {
+                f"AC-{req}-{ordinal}"
+                for req, ordinal in re.findall(r"#ac-(\d+)-(\d+)(?!\d)", row[5], re.IGNORECASE)
+            }
+            if linked and ac_id not in linked:
+                errors.append(
+                    f"{pkg_label}/tasks.md: Gate 2 row '{ac_id}' links to the planned check for {', '.join(sorted(linked))}"
+                )
     allowed_bullets = {"PASS", "UNCHECKED"} if allow_unchecked else {"PASS"}
     for bullet_name in ("Backward scope check", "Reference and catalog consistency"):
         m = re.search(rf"^[-*]\s+{re.escape(bullet_name)}:\s*(.+)$", g2_section, re.MULTILINE)
@@ -358,6 +462,15 @@ def _validate_gate2_and_tasks(
     any_covers_field = any("Covers" in fields for _, fields in parsed_tasks)
     require_covers = (not allow_unchecked) and (single_target or any_covers_field)
     declared_reqs_set = set(unique_reqs or ())
+    if require_covers and parsed_tasks:
+        covered: set[str] = set()
+        for _, fields in parsed_tasks:
+            covered |= _acs_in_scope(fields.get("Covers", ""), spec_acs)
+        for ac in dict.fromkeys(spec_acs):
+            if ac not in covered and ac not in provisional_acs:
+                errors.append(f"{pkg_label}/tasks.md: no task '- Covers:' {ac}")
+    if single_target:
+        _validate_task_graph(parsed_tasks, pkg_label, errors)
     for title, fields in parsed_tasks:
         covers_raw = fields.get("Covers", "")
         covered_reqs = REQ_TOKEN_RE.findall(covers_raw)
@@ -421,6 +534,45 @@ _UNBLOCKED_VALUES = {"", "none", "n/a", "-"}
 _NEW_MARKER_RE = re.compile(r"\s*\(new\)\s*$", re.IGNORECASE)
 
 
+_PATHLIKE_RE = re.compile(r"^[^\s()]*(?:/|\.[A-Za-z0-9]+(?::|$))[^\s()]*$")
+_LINE_SUFFIX_RE = re.compile(r"(?::\d+(?:[-:]\d+)?|#L\d+(?:-L?\d+)?)$")
+
+
+def _expand_braces(token: str) -> list[str]:
+    """Expand shell-style `{a,b}` alternatives in a path token."""
+    m = re.search(r"\{([^{}]*,[^{}]*)\}", token)
+    if not m:
+        return [token]
+    return [
+        expanded
+        for alt in m.group(1).split(",")
+        for expanded in _expand_braces(token[: m.start()] + alt.strip() + token[m.end() :])
+    ]
+
+
+def _split_file_tokens(cell: str) -> list[str]:
+    """Split a path cell on commas outside backticks and braces, dropping prose after each path."""
+    if cell.count("`") % 2:
+        return cell.split(",")
+    # Braces expand on the path only, so commas in a `::Symbol{A, B}` suffix are left alone.
+    cell = re.sub(
+        r"`([^`]+)`(\s*\(new\))?",
+        lambda m: ", ".join(f"`{t}`{m.group(2) or ''}" for t in _expand_braces(m.group(1).split("::", 1)[0])),
+        cell,
+        flags=re.IGNORECASE,
+    )
+    tokens: list[str] = []
+    for part in re.split(r",(?=(?:[^`]*`[^`]*`)*[^`]*$)", cell):
+        part = part.strip()
+        if not part.startswith("`"):
+            tokens.append(re.sub(r"\s+[—–-]\s+.*$", "", part))
+            continue
+        for idx, m in enumerate(re.finditer(r"`([^`]+)`(\s*\(new\))?", part, re.IGNORECASE)):
+            if idx == 0 or _PATHLIKE_RE.match(m.group(1)):
+                tokens.append(m.group(0))
+    return tokens
+
+
 def _parse_file_token(raw_tok: str) -> tuple[str, bool]:
     """Parse a `- Files:` / `Components` token into `(normalized_path, has_new_marker)`."""
     tok = raw_tok.strip()
@@ -437,7 +589,7 @@ def _parse_file_token(raw_tok: str) -> tuple[str, bool]:
     link_m = re.match(r"^\[[^\]]*\]\(([^)]+)\)$", tok)
     if link_m:
         tok = link_m.group(1).strip("<> ")
-    tok = tok.split("::", 1)[0].strip("` ").strip()
+    tok = _LINE_SUFFIX_RE.sub("", tok.split("::", 1)[0].strip("` ").strip())
     if _NEW_MARKER_RE.search(tok):
         tok = _NEW_MARKER_RE.sub("", tok).strip()
         is_new = True
@@ -454,15 +606,51 @@ def _normalize_file_token(raw_tok: str) -> str:
 def _task_depends_on(deps_raw: str, target_title: str) -> bool:
     """Return True if deps_raw references target_title by `Task <N>` or title substring."""
     num_m = re.match(r"^Task\s+([A-Za-z0-9_.-]+?)(?::|\s|$)", target_title, re.IGNORECASE)
-    if num_m and re.search(rf"\bTask\s+{re.escape(num_m.group(1))}\b", deps_raw, re.IGNORECASE):
-        return True
-    if target_title.lower() in deps_raw.lower():
+    if num_m:
+        # `Task 1` must not match a reference to `Task 1.2` or `Task 12`.
+        if re.search(rf"\bTask\s+{re.escape(num_m.group(1))}(?![\w-]|\.\w)", deps_raw, re.IGNORECASE):
+            return True
+    elif target_title.lower() in deps_raw.lower():
         return True
     if ":" in target_title and not re.search(r"\bTask\s+[A-Za-z0-9_.-]+", deps_raw, re.IGNORECASE):
         suffix = target_title.split(":", 1)[1].strip().lower()
         if len(suffix) >= 3 and suffix in deps_raw.lower():
             return True
     return False
+
+
+def _validate_task_graph(
+    parsed_tasks: list[tuple[str, dict[str, str]]],
+    pkg_label: str,
+    errors: list[str],
+) -> None:
+    """Report dependencies on undeclared tasks and dependency cycles."""
+    titles = [title for title, _ in parsed_tasks]
+    declared = {m.group(1) for t in titles if (m := re.match(r"^Task\s+(\d+(?:\.\d+)*)\b", t, re.IGNORECASE))}
+    edges: dict[str, set[str]] = {}
+    for title, fields in parsed_tasks:
+        edges[title] = set()
+        for field in ("Dependencies", "Blocked by"):
+            raw = fields.get(field, "").strip("` .;,")
+            if raw.lower() in _UNBLOCKED_VALUES or re.match(r"none\b", raw, re.IGNORECASE):
+                continue
+            edges[title].update(t for t in titles if t != title and _task_depends_on(raw, t))
+            # A field naming another package may cite that package's task numbers.
+            if re.search(r"\.\./|docs/specs/|\b\d{4}-\d{2}-\d{2}-\w", raw):
+                continue
+            for num in dict.fromkeys(re.findall(r"\bTask\s+(\d+(?:\.\d+)*)\b", raw, re.IGNORECASE)):
+                if num not in declared:
+                    errors.append(f"{pkg_label}/tasks.md: task '{title}' '- {field}:' references unknown 'Task {num}'")
+    remaining = dict(edges)
+    while ready := [t for t, deps in remaining.items() if not deps & remaining.keys()]:
+        for title in ready:
+            del remaining[title]
+    # Drop tasks that only sit downstream of a cycle, leaving its members.
+    while leaves := [t for t in remaining if not any(t in remaining[o] for o in remaining)]:
+        for title in leaves:
+            del remaining[title]
+    if remaining:
+        errors.append(f"{pkg_label}/tasks.md: dependency cycle involving {', '.join(repr(t) for t in remaining)}")
 
 
 def _has_glob(path: str) -> bool:
@@ -559,7 +747,7 @@ def _validate_task_parallelism(
         is_explicit_none = has_files_field and files_raw.strip("` .;,").lower() in {"none", "n/a", "-"}
         files = [
             norm
-            for tok in files_raw.split(",")
+            for tok in _split_file_tokens(files_raw)
             if (norm := _normalize_file_token(tok))
         ]
         satisfied_files = is_explicit_none or bool(files)
@@ -624,6 +812,71 @@ def _validate_task_parallelism(
             )
 
 
+# A bare "exit 3" may be command text, so without "code" the number must be backticked or parenthesized.
+_EXIT_CODE_RE = re.compile(
+    r"(?:(?:\bexit\s+(?:code|status)|\(exit)\b\s*[:=]?\s*`?|\bexit(?:ed)?(?:\s+with)?:?\s+`)(-?\d+)",
+    re.IGNORECASE,
+)
+# "expected" must qualify the code itself; "expected 200, got 500" is a failure message.
+_EXPECTED_EXIT_RE = re.compile(
+    r"`?\s*[,;(—–-]?\s*(?:as\s+)?expected\b(?!\s*[:=]|\s+\d)(?![^)\n]*\b(?:got|but|received|actual)\b)", re.IGNORECASE
+)
+_EXIT_SPAN_RE = re.compile(r"(?:exit(?:ed)?(?:\s+(?:code|status))?\s*[:=]?\s*)?-?\d+", re.IGNORECASE)
+_MANUAL_COMMAND_RE = re.compile(r"[`\s]*(?:N/?A|manual)(?![\w./-])", re.IGNORECASE)
+
+
+def _exit_code_text(text: str) -> str:
+    """Drop inline code that is command text, keeping spans that only state an exit code."""
+    return re.sub(r"(`+)(?!`)(.*?)(?<!`)\1(?!`)", lambda m: m[0] if _EXIT_SPAN_RE.fullmatch(m[2].strip()) else "", text)
+
+
+def _run_command_problem(block: list[tuple[str, str]]) -> tuple[str, bool] | None:
+    """Return (why a run's command record cannot support a PASS, whether it is merely missing), or None."""
+    commands: list[tuple[str, str]] = []  # (raw, masked) text of each command and its details
+    shared = ""  # text whose exit code covers every command
+    field = ""
+    in_list = False
+    item_indent: int | None = None
+    for masked, raw in block[1:]:
+        # A bare `- Commands:` header may be followed by nested bullets or by sibling ones.
+        item = re.match(r"^(\s*)(?:[-*]|\d+[.)])\s+(?=`|N/A\b)", masked) if field == "command" and in_list else None
+        if item and (item_indent is None or len(item[1]) <= item_indent):
+            item_indent = len(item[1])
+            commands.append((raw[item.end():], masked[item.end():]))
+        elif m := re.match(r"^[-*]\s+([^:]+):(.*)$", masked):
+            in_list = not m.group(2).strip("* ")
+            item_indent = None
+            field = m.group(1).strip("* ").lower()
+            if re.match(r"commands?\b", field):
+                field = "command"
+                commands.append((m.group(2), m.group(2)))
+                shared += f"{m.group(1)}\n"
+            elif field == "exit code":
+                shared += f"{masked}\n"
+        elif re.match(r"^(?:[-*]\s|#)", masked):
+            field = ""
+        elif field == "command":
+            prev_raw, prev_masked = commands[-1]
+            commands[-1] = (f"{prev_raw}\n{raw}", f"{prev_masked}\n{masked}")
+    commands = [c for c in commands if c[0].strip("*` \n")]
+    if not commands:
+        return "has no '- Command:' entry", True
+    shared = _exit_code_text(shared)
+    texts = [_exit_code_text(masked) for _, masked in commands]
+    for text in (shared, *texts):
+        for m in _EXIT_CODE_RE.finditer(text):
+            if int(m[1]) != 0 and not _EXPECTED_EXIT_RE.match(text, m.end()):
+                return f"recorded exit code {m[1]}; write '(exit code: `{m[1]}`, expected)' if that is the passing result", False
+    bare = sum(
+        not (_EXIT_CODE_RE.search(text) or _MANUAL_COMMAND_RE.match(raw))
+        for (raw, _), text in zip(commands, texts, strict=True)
+    )
+    if bare and not _EXIT_CODE_RE.search(shared):
+        which = "its command" if len(commands) == 1 else f"{bare} of its {len(commands)} commands"
+        return f"records no exit code for {which}", True
+    return None
+
+
 def _validate_execution_runs(
     verif_text: str,
     planned_sec: str,
@@ -631,6 +884,10 @@ def _validate_execution_runs(
     status: str,
     pkg_label: str,
     errors: list[str],
+    notes: list[str],
+    *,
+    single_target: bool = True,
+    committed_runs: frozenset[str] = frozenset(),
 ) -> None:
     exec_sec = _extract_section(verif_text, "Execution evidence")
     run_blocks = [
@@ -641,12 +898,25 @@ def _validate_execution_runs(
         errors.append(f"{pkg_label}/verification.md: Execution evidence missing run record in {status}")
         return
 
+    raw_blocks: list[list[tuple[str, str]]] = []
+    in_evidence = in_run = False
+    for masked, raw in _masked_lines(verif_text):
+        if masked.startswith("## "):
+            in_evidence = masked[3:].strip().lower().startswith("execution evidence")
+            in_run = False
+        elif in_evidence and re.match(r"^###\s+Run\s+\d+\b", masked):
+            in_run = True
+            raw_blocks.append([])
+        if in_run:
+            raw_blocks[-1].append((masked, raw))
+
     ac_outcomes: dict[str, str] = {}
+    ac_run: dict[str, int] = {}
     run_by_slug: dict[str, tuple[dict[str, str], str | None]] = {}
     any_result_line = False
     block_fallback: str | None = None
 
-    for block in run_blocks:
+    for run_idx, block in enumerate(run_blocks):
         base_slug = heading_slug(block.splitlines()[0].lstrip("#").strip())
         run_slug = base_slug
         if run_slug in run_by_slug:
@@ -655,24 +925,30 @@ def _validate_execution_runs(
             while run_slug in run_by_slug:
                 run_slug = f"{base_slug}-{idx}"
                 idx += 1
-        result_lines = re.findall(r"^[-*]\s+Result:\s*(.+)$", strip_fenced_code_blocks(block), re.MULTILINE)
+        block_clean = strip_fenced_code_blocks(block)
+        result_lines = re.findall(r"^[-*]\s+Result:\s*(.+)$", block_clean, re.MULTILINE)
         block_acs: dict[str, str] = {}
         block_fallback = None
         for rl in result_lines:
             any_result_line = True
-            matches = re.findall(r"(AC-\d+-\d+)\s*:?\s*`?(PASS|FAIL|BLOCKED|UNCHECKED)`?", rl)
-            if matches:
-                for ac_id, outcome in matches:
-                    ac_outcomes[ac_id] = outcome
-                    block_acs[ac_id] = outcome
-            elif re.search(r"\b(?:FAIL|BLOCKED|UNCHECKED)\b", rl):
-                block_fallback = "FAIL"
-            elif re.search(r"\bPASS\b", rl):
-                block_fallback = "PASS"
-        if block_fallback is not None:
-            for ac in spec_acs:
-                if ac not in block_acs:
-                    ac_outcomes[ac] = block_fallback
+            line_acs, line_fallback = _parse_result_line(rl)
+            block_acs.update(line_acs)
+            block_fallback = line_fallback or block_fallback
+        run_outcomes = dict(block_acs)
+        scope = _checked_scope(block_clean, spec_acs)
+        for ac in spec_acs:
+            if ac in block_acs:
+                continue
+            if scope is not None:
+                if ac in scope:
+                    run_outcomes[ac] = block_fallback or "missing"
+            elif block_fallback == "FAIL":
+                run_outcomes[ac] = "FAIL"
+            elif block_fallback == "PASS" and ac not in ac_outcomes:
+                # Without a scope, a bare PASS cannot be shown to have re-run an earlier failure.
+                run_outcomes[ac] = "PASS"
+        ac_outcomes.update(run_outcomes)
+        ac_run.update(dict.fromkeys(run_outcomes, run_idx))
         run_by_slug[run_slug] = (block_acs, block_fallback)
 
     if not any_result_line:
@@ -685,6 +961,20 @@ def _validate_execution_runs(
             outcome = ac_outcomes.get(ac, "missing")
             if outcome != "PASS":
                 errors.append(f"{pkg_label}/verification.md: {ac} latest Result is '{outcome}' (expected PASS) in {status}")
+
+    if single_target:
+        # Only runs that supply an AC's latest PASS are evidence; earlier failed runs are history.
+        relied_on: dict[int, list[str]] = {}
+        for ac in dict.fromkeys(spec_acs):
+            if ac_outcomes.get(ac) == "PASS":
+                relied_on.setdefault(ac_run[ac], []).append(ac)
+        for run_idx, acs in sorted(relied_on.items()):
+            if problem := _run_command_problem(raw_blocks[run_idx]):
+                title = raw_blocks[run_idx][0][0].lstrip("#").strip()
+                reason, is_missing = problem
+                # Demanding a record nobody kept would invite invented evidence, so committed history only gets a note.
+                sink = notes if is_missing and title in committed_runs else errors
+                sink.append(f"{pkg_label}/verification.md: '{title}' passes {', '.join(acs)} but {reason}")
 
     current_ac: str | None = None
     for line in planned_sec.splitlines():
@@ -709,6 +999,10 @@ def _validate_verification(
     status: str,
     pkg_label: str,
     errors: list[str],
+    notes: list[str],
+    *,
+    single_target: bool = True,
+    committed_runs: frozenset[str] = frozenset(),
 ) -> None:
     verif_clean = strip_fenced_code_blocks(verif_text)
     planned_sec = _extract_section(verif_text, "Planned checks")
@@ -722,12 +1016,17 @@ def _validate_verification(
     if status in {"In-Testing", "Verified"}:
         if re.search(r"^[-*]\s+Execution:\s*(?:Not run\b|Blocked pending)", verif_clean, re.MULTILINE):
             errors.append(f"{pkg_label}/verification.md: planned check still marked Not run / Blocked pending in {status}")
-        _validate_execution_runs(verif_text, planned_sec, spec_acs, status, pkg_label, errors)
+        _validate_execution_runs(
+            verif_text, planned_sec, spec_acs, status, pkg_label, errors, notes,
+            single_target=single_target, committed_runs=committed_runs,
+        )
 
     if status == "Verified":
         obs_sec = _extract_section(verif_text, "Real-world observations")
         if not obs_sec or obs_sec.strip() == "No real-world confirmation has been recorded.":
             errors.append(f"{pkg_label}/verification.md: Real-world observations missing confirmation for Verified")
+        elif single_target and not _has_iso_date(obs_sec):
+            errors.append(f"{pkg_label}/verification.md: Real-world observations have no dated entry for Verified")
 
 
 def _validate_cited_paths(
@@ -744,11 +1043,11 @@ def _validate_cited_paths(
         comp_sec = _extract_section(contents["design.md"], "Components")
         for row in _parse_table_rows(comp_sec):
             if len(row) >= 2:
-                for tok in row[1].split(","):
+                for tok in _split_file_tokens(row[1]):
                     raw_entries.append(("design.md", tok))
     if "tasks.md" in contents:
         for _, fields in _parse_task_blocks(contents["tasks.md"]):
-            for tok in fields.get("Files", "").split(","):
+            for tok in _split_file_tokens(fields.get("Files", "")):
                 raw_entries.append(("tasks.md", tok))
 
     entries_by_key: dict[tuple[str, str], bool] = {}
@@ -799,6 +1098,133 @@ def _validate_cited_paths(
                 )
 
 
+def _validate_requirement_bodies(req_section: str, pkg_label: str, errors: list[str]) -> None:
+    """Check each `### REQ-NNN` body for its source, statement, and delta fields."""
+    for block in re.split(r"(?=^#{2,6}\s+`?REQ-\d+)", req_section, flags=re.MULTILINE):
+        req_m = DECLARED_REQ_RE.match(block)
+        if not req_m:
+            continue
+        req = req_m.group(1)
+        if not re.search(r"^[-*]\s+Source intent:[ \t]*\S", block, re.MULTILINE | re.IGNORECASE):
+            errors.append(f"{pkg_label}/spec.md: {req} states no 'Source intent'")
+        stmt = re.search(r"^[-*]\s+Statement:(.*?)(?=^[-*#]|\Z)", block, re.MULTILINE | re.DOTALL | re.IGNORECASE)
+        if not stmt or not re.search(r"\bSHALL\b", stmt.group(1), re.IGNORECASE):
+            errors.append(f"{pkg_label}/spec.md: {req} has no 'Statement' with SHALL")
+        if re.search(r"^[-*]\s+(?:Changes|Retires):", block, re.MULTILINE) and not re.search(
+            r"^[-*]\s+Previous contract:[ \t]*\S", block, re.MULTILINE | re.IGNORECASE
+        ):
+            errors.append(f"{pkg_label}/spec.md: {req} changes prior behavior but states no 'Previous contract'")
+
+
+def _validate_history(
+    spec_text: str, status: str, pkg_label: str, errors: list[str], *, single_target: bool
+) -> None:
+    """Require a recorded transition; for a single target, a dated entry that names the current status."""
+    hist = _extract_section(spec_text, "Approvals and lifecycle history")
+    if not hist or hist.strip() == "No approval or lifecycle transition has been recorded yet.":
+        errors.append(f"{pkg_label}/spec.md: Approvals and lifecycle history missing confirmation for {status}")
+    elif single_target and not any(
+        status.lower() in entry.lower() and _has_iso_date(entry)
+        for entry in re.split(r"^(?=[-*|#])", hist, flags=re.MULTILINE)
+    ):
+        errors.append(f"{pkg_label}/spec.md: no dated lifecycle history entry names current status '{status}'")
+
+
+_GIT_LOCATION_VARS = {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX"}
+
+
+def _git(cwd: Path, *args: str) -> str | None:
+    """Run a read-only git command, or return None when git or its history is unavailable."""
+    # Hooks export repository locations relative to their own directory, which break `-C`.
+    env = {k: v for k, v in os.environ.items() if k not in _GIT_LOCATION_VARS}
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(cwd), *args],
+            env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return proc.stdout if proc.returncode == 0 else None
+
+
+def _committed_tested_runs(pkg_dir: Path) -> frozenset[str]:
+    """Return run titles in HEAD's verification.md when HEAD already records the package as tested."""
+    spec_text = _git(pkg_dir, "show", "HEAD:./spec.md")
+    if spec_text is None or not _is_iso_date(_parse_metadata_fields(spec_text).get("First entered In-Testing", "")):
+        return frozenset()
+    evidence = _extract_section(_git(pkg_dir, "show", "HEAD:./verification.md") or "", "Execution evidence")
+    return frozenset(t.strip() for t in re.findall(r"^###\s+(Run\s+\d+\b.*)$", evidence, re.MULTILINE))
+
+
+def _requirement_bodies(spec_text: str) -> dict[str, list[str]]:
+    """Return each REQ's non-blank body lines, minus the `- Current contract:` pointer a delta may add."""
+    bodies: dict[str, list[str]] = {}
+    current: list[str] | None = None
+    level = 0
+    in_pointer = False
+    for masked, raw in _masked_lines(spec_text):
+        heading = re.match(r"^(#{1,6})\s", masked)
+        if req_m := DECLARED_REQ_RE.match(masked):
+            current = bodies.setdefault(req_m.group(1), [])
+            level = len(heading.group(1)) if heading else 0
+            in_pointer = False
+            continue
+        if heading and len(heading.group(1)) <= level:
+            current = None
+        if current is None or not raw.strip():
+            continue
+        if re.match(r"^[-*]\s+Current contract:", masked):
+            in_pointer = True
+        elif not (in_pointer and raw[0].isspace()):
+            in_pointer = False
+            current.append(raw)
+    return bodies
+
+
+def _validate_frozen_requirements(
+    pkg_dir: Path, spec_text: str, first_entered: str, errors: list[str], notes: list[str]
+) -> bool:
+    """Compare REQ/AC bodies with the commit that first recorded `First entered In-Testing`.
+
+    Return whether the package counts as tested; without readable history its own date decides.
+    """
+    label = f"{pkg_dir.name}/spec.md"
+    pattern = r"^[-*][[:space:]]+First entered In-Testing:[[:space:]]*[0-9]{4}-"
+    log = _git(pkg_dir, "log", "--topo-order", "--reverse", "--format=%H", "-a", f"-G{pattern}", "--", "spec.md")
+    if log is None:
+        notes.append(f"{label}: frozen REQ/AC check did not run (no readable git history)")
+        return _is_iso_date(first_entered)
+    if (_git(pkg_dir, "rev-parse", "--is-shallow-repository") or "").strip() == "true":
+        notes.append(f"{label}: frozen REQ/AC check saw only a shallow clone; earlier edits may be missed")
+    for sha in log.split():
+        frozen_text = _git(pkg_dir, "show", f"{sha}:./spec.md")
+        frozen_date = _parse_metadata_fields(frozen_text or "").get("First entered In-Testing", "")
+        if frozen_text and _is_iso_date(frozen_date):
+            break
+    else:
+        if _is_iso_date(first_entered):
+            notes.append(f"{label}: frozen REQ/AC check did not run (no commit records 'First entered In-Testing' yet)")
+        return False
+
+    since = f"commit {sha[:9]}"
+    if first_entered != frozen_date:
+        errors.append(
+            f"{label}: First entered In-Testing is '{first_entered}' but was first recorded as {frozen_date} in {since}; never reset it"
+        )
+    frozen, current = _requirement_bodies(frozen_text), _requirement_bodies(spec_text)
+    for req in sorted(frozen.keys() | current.keys()):
+        if req not in current:
+            problem = "was removed"
+        elif req not in frozen:
+            problem = "was added"
+        elif frozen[req] != current[req]:
+            problem = "body differs"
+        else:
+            continue
+        errors.append(f"{label}: {req} {problem} since testing began ({since}); restore it and use a linked delta package")
+    return True
+
+
 def _validate_single_package(
     pkg_dir: Path,
     *,
@@ -808,6 +1234,7 @@ def _validate_single_package(
     index_records: dict[str, dict[str, Any]],
     slug_cache: dict[Path, set[str]],
     errors: list[str],
+    notes: list[str],
     check_paths: bool = False,
 ) -> tuple[list[str], list[str]]:
     """Validate one spec package directory and return (declared_reqs, declared_adrs)."""
@@ -889,6 +1316,8 @@ def _validate_single_package(
 
     req_section = _extract_section(spec_text, "Requirements")
     spec_acs = AC_DECL_RE.findall(req_section)
+    for ac in sorted({ac for ac in spec_acs if spec_acs.count(ac) > 1}):
+        errors.append(f"{pkg_id}/spec.md: duplicate {ac} declaration within package")
     provisional_reqs = set(PROVISIONAL_REQ_RE.findall(spec_clean))
     provisional_acs = set(PROVISIONAL_AC_RE.findall(spec_clean))
 
@@ -901,15 +1330,36 @@ def _validate_single_package(
                 errors.append(f"{pkg_id}/spec.md: {req} has no declared AC-{req_num}-* acceptance criteria")
 
         first_entered = meta.get("First entered In-Testing", "")
+        # Tested packages have frozen REQ/AC/ADR bodies, so authoring rules apply only until that is committed.
+        # Under `--all`, packages that predate the `First entered In-Testing` field are exempt too.
+        if single_target:
+            tested = _validate_frozen_requirements(pkg_dir, spec_text, first_entered, errors, notes)
+        else:
+            tested = _is_iso_date(first_entered) or "First entered In-Testing" not in meta
+        if not tested and (status in {"Planning", "In-Progress"} or _is_iso_date(first_entered)):
+            for req in unique_reqs:
+                req_num = req.split("-", 1)[1]
+                success = f"AC-{req_num}-1"
+                if success in spec_acs and success not in provisional_acs and f"AC-{req_num}-2" not in spec_acs:
+                    errors.append(f"{pkg_id}/spec.md: {req} has no boundary/failure criterion AC-{req_num}-2")
+            _validate_requirement_bodies(req_section, pkg_id, errors)
+            if not _extract_section(spec_text, "Non-goals"):
+                errors.append(f"{pkg_id}/spec.md: missing or empty '## Non-goals' section")
+            for block in re.split(r"(?=^#{2,6}\s)", decisions_clean, flags=re.MULTILINE):
+                adr_m = DECLARED_ADR_RE.match(block)
+                if (
+                    adr_m
+                    and not re.search(r"^[-*]\s+State:\s*(?:Superseded|Abandoned)", block, re.MULTILINE)
+                    and not re.search(r"^[-*]\s+Inversion bound:[ \t]*\S", block, re.MULTILINE | re.IGNORECASE)
+                ):
+                    errors.append(f"{pkg_id}/decisions.md: {adr_m.group(1)} states no 'Inversion bound'")
         if status in {"In-Testing", "Verified"}:
-            if not DATE_RE.match(first_entered):
+            if not _is_iso_date(first_entered):
                 errors.append(f"{pkg_id}/spec.md: First entered In-Testing must be YYYY-MM-DD in {status} (got '{first_entered}')")
             if provisional_reqs or provisional_acs:
                 errors.append(f"{pkg_id}/spec.md: [PROVISIONAL] items cannot remain in {status}")
-        if status == "Verified":
-            hist_sec = _extract_section(spec_text, "Approvals and lifecycle history")
-            if not hist_sec or hist_sec.strip() == "No approval or lifecycle transition has been recorded yet.":
-                errors.append(f"{pkg_id}/spec.md: Approvals and lifecycle history missing confirmation for Verified")
+        if status == "Verified" or (single_target and status in {"In-Progress", "In-Testing"}):
+            _validate_history(spec_text, status, pkg_id, errors, single_target=single_target)
 
         for doc_name, doc_text in contents.items():
             if doc_name == "spec.md":
@@ -937,8 +1387,12 @@ def _validate_single_package(
                 allow_unchecked=is_workspace_planning,
             )
         if "verification.md" in contents and not is_workspace_planning:
-            _validate_verification(contents["verification.md"], spec_acs, status, pkg_id, errors)
-    if check_paths:
+            _validate_verification(
+                contents["verification.md"], spec_acs, status, pkg_id, errors, notes,
+                single_target=single_target,
+                committed_runs=_committed_tested_runs(pkg_dir) if single_target else frozenset(),
+            )
+    if check_paths and status != "Superseded":
         _validate_cited_paths(pkg_dir, contents, workspace_root, status, pkg_id, errors)
 
     return unique_reqs, unique_adrs
@@ -974,19 +1428,20 @@ def validate_workspace(
 ) -> dict[str, Any]:
     """Validate all specs (or one package) under root and return structured report."""
     errors: list[str] = []
+    notes: list[str] = []
     specs_dir, single_pkg = _resolve_specs_dir(Path(root))
     if force_all:
         single_pkg = None
     if specs_dir is None or not specs_dir.is_dir():
-        return {"valid": False, "errors": [f"docs/specs directory not found under '{root}'"], "packages": []}
+        return {"valid": False, "errors": [f"docs/specs directory not found under '{root}'"], "notes": notes, "packages": []}
 
     index_path = specs_dir / "INDEX.md"
     if not index_path.is_file():
-        return {"valid": False, "errors": [f"Missing catalog file: {index_path}"], "packages": []}
+        return {"valid": False, "errors": [f"Missing catalog file: {index_path}"], "notes": notes, "packages": []}
 
     index_text = _read_utf8(index_path, "INDEX.md", errors)
     if index_text is None:
-        return {"valid": False, "errors": errors, "packages": []}
+        return {"valid": False, "errors": errors, "notes": notes, "packages": []}
 
     workspace_root = _find_workspace_root(specs_dir)
     slug_cache: dict[Path, set[str]] = {}
@@ -1012,6 +1467,7 @@ def validate_workspace(
                 index_records=index_records,
                 slug_cache=slug_cache,
                 errors=errors,
+                notes=notes,
                 check_paths=check_paths,
             )
         else:
@@ -1040,6 +1496,7 @@ def validate_workspace(
     return {
         "valid": len(errors) == 0,
         "errors": errors,
+        "notes": notes,
         "packages": [p.name for p in target_dirs],
     }
 
@@ -1067,7 +1524,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.json:
         print(json.dumps(report, indent=2))
-    elif report["valid"]:
+        return 0 if report["valid"] else 1
+    for note in report["notes"]:
+        print(f"NOTE: {note}", file=sys.stderr)
+    if report["valid"]:
         print(f"OK ({len(report['packages'])} package(s) validated, stage={args.stage})")
     else:
         for err in report["errors"]:

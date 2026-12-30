@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -31,8 +32,11 @@ from validate_specs import (
     PROVISIONAL_REQ_RE,
     VALID_STATUSES,
     VERIF_AC_HEADING_RE,
+    _expand_ac_refs,
     _expand_id_cell,
     _parse_file_token,
+    _parse_result_line,
+    _split_file_tokens,
     extract_heading_slugs,
     heading_slug,
     main,
@@ -600,17 +604,16 @@ def test_provisional_blocked_scoped_strictly_to_provisional_items(tmp_path: Path
         )
         f = _patch(f, f"{pkg}/spec.md", "### REQ-001: Validate sample input [PROVISIONAL]", "### REQ-001: Validate sample input")
         f = _patch(f, f"{pkg}/spec.md", "- Open question: Exact timeout ceiling?\n- Owner deferral: Deferred by Sam on 2026-11-18.\n- Blocked scope: AC-001-2 and dependent tasks.\n", "")
-        f = _patch(f, f"{pkg}/spec.md", "- AC-001-2 — Deferred [PROVISIONAL]: Raises ValueError on negative count.\n", "")
+        f = _patch(f, f"{pkg}/spec.md", "- AC-001-2 — Deferred [PROVISIONAL]:", "- AC-001-2 — Boundary/failure:")
         f = _patch(f, f"{pkg}/spec.md", "## Assumptions and owner-deferred questions",
                    "### REQ-002: Deferred [PROVISIONAL]\n\n- Source intent: User.\n- Open question: Timeout?\n- Owner deferral: Sam.\n- Blocked scope: AC-002-1.\n- Statement: WHEN timed out, THE system SHALL abort.\n- AC-002-1 — Deferred [PROVISIONAL]: Pending timeout.\n\n## Assumptions and owner-deferred questions")
         for doc in ("decisions.md", "design.md", "tasks.md", "verification.md"):
             f = _append(f, f"{pkg}/{doc}", "\nCovers: REQ-002.\n")
-        f = _patch(f, f"{pkg}/tasks.md", "- Covers: REQ-001 / AC-001-1, AC-001-2", "- Covers: REQ-001 / AC-001-1, REQ-002 / AC-002-1")
-        f = _patch(f, f"{pkg}/tasks.md", "| REQ-001 | AC-001-2 |", "| REQ-002 | AC-002-1 |")
-        f = _patch(f, f"{pkg}/tasks.md", f"[AC-001-2](./verification.md#ac-001-2-req-001) | {ac1_status} |",
-                   f"[AC-002-1](./verification.md#ac-002-1-req-002) | {ac2_status} |")
-        f = _patch(f, f"{pkg}/verification.md", "### AC-001-2 (REQ-001)", "### AC-002-1 (REQ-002)")
-        f = _patch(f, f"{pkg}/verification.md", "- Execution: Not run.\n\n## Execution", "- Execution: Blocked pending REQ-002 [PROVISIONAL] resolution.\n\n## Execution")
+        f = _patch(f, f"{pkg}/tasks.md", "- Covers: REQ-001 / AC-001-1, AC-001-2", "- Covers: REQ-001 / AC-001-1, AC-001-2, REQ-002 / AC-002-1")
+        f = _patch(f, f"{pkg}/tasks.md", "\n\n- Backward scope check:",
+                   f"\n| REQ-002 | AC-002-1 | [Rationale](./decisions.md#architectural-rationale) | [Boundaries](./design.md#boundaries-and-recovery) | [Task 1](#task-1-implement-validation) | [AC-002-1](./verification.md#ac-002-1-req-002) | {ac2_status} |\n\n- Backward scope check:")
+        f = _patch(f, f"{pkg}/verification.md", "## Execution evidence",
+                   "### AC-002-1 (REQ-002)\n\n- Method: Blocked pending REQ-002 [PROVISIONAL] resolution.\n- Expected outcome: Pending.\n- Execution: Blocked pending REQ-002 [PROVISIONAL] resolution.\n\n## Execution evidence")
         return _patch(f, "docs/specs/INDEX.md", "| REQ-001 |", "| REQ-001, REQ-002 |")
 
     assert _check_pkg(tmp_path, "mixed_ok", _build_mixed("PASS — settled"))["valid"] is True
@@ -744,6 +747,7 @@ def test_brownfield_index_spaced_hyphen_and_emdash_ranges(tmp_path: Path) -> Non
         for d in ("decisions.md", "design.md", "tasks.md", "verification.md"):
             f = _append(f, f"{pkg}/{d}", "\nCovers: " + ", ".join(f"REQ-{n:03d}" for n in range(start + 1, end + 1)) + ".\n")
         for n in range(start + 1, end + 1):
+            f = _patch(f, f"{pkg}/tasks.md", "- Covers: ", f"- Covers: REQ-{n:03d} / AC-{n:03d}-1, ")
             f = _patch(f, f"{pkg}/tasks.md", "\n\n- Backward scope check:", f"\n| REQ-{n:03d} | AC-{n:03d}-1 | [Rationale](./decisions.md#architectural-rationale) | [Interfaces](./design.md#interfaces-and-flow) | [Task 1](#task-1-implement-validation) | [AC-{n:03d}-1](./verification.md#ac-{n:03d}-1-req-{n:03d}) | PASS — verified |\n\n- Backward scope check:")
             f = _patch(f, f"{pkg}/verification.md", "## Execution evidence", f"### AC-{n:03d}-1 (REQ-{n:03d})\n\n- Method: Unit.\n- Expected outcome: Ok.\n- Execution: [Run 1](#run-1--2026-11-18)\n\n## Execution evidence")
             f = _patch(f, f"{pkg}/verification.md", f"AC-{start:03d}-2 `PASS`", f"AC-{start:03d}-2 `PASS`, AC-{n:03d}-1 `PASS`")
@@ -843,7 +847,20 @@ def test_skill_md_and_antigravity_reference_links_resolve() -> None:
     assert "references/antigravity.md" in skill_targets
     skill_text, anti_text = skill_md.read_text(encoding="utf-8"), antigravity_md.read_text(encoding="utf-8")
     assert "spec-review" in skill_text and "design-review" in skill_text and "(new)" in skill_text
+    assert "when running inside Google Antigravity" in skill_text
+    assert "Phase-split context hygiene" in skill_text and "code-review" in skill_text
+    for host_only_token in ("invoke_subagent", "ConversationService", "CreateConversation", "diff-auditor", "prepare_code_review.py"):
+        assert host_only_token not in skill_text, f"SKILL.md leaked Antigravity/external token: {host_only_token}"
     assert "spec-review" in anti_text and "design-review" in anti_text
+    for required_anti in (
+        'Model="flash"',
+        "Gemini Hydrogen (High)",
+        "CreateConversation",
+        "ANTIGRAVITY_PROJECT_ID",
+        "Three-phase thread handoff",
+        "/goal",
+    ):
+        assert required_anti in anti_text, f"antigravity.md missing required handoff/tier contract: {required_anti}"
 
 
 def test_provisional_and_ac_backtick_parity(tmp_path: Path) -> None:
@@ -1091,3 +1108,315 @@ def test_c4_spec_driven_template_and_contract_parity(tmp_path: Path) -> None:
     tasks_rel = f"docs/specs/{feat_id}/tasks.md"
     extracted[tasks_rel] = extracted[tasks_rel].replace("| UNCHECKED |", "| PASS |").replace(": UNCHECKED", ": PASS")
     assert _check_pkg(tmp_path, "c4_parity", extracted)["valid"] is True
+
+
+def _in_progress_files(**overrides: Any) -> dict[str, str]:
+    base: dict[str, Any] = {
+        "status": "In-Progress",
+        "first_entered": "Never",
+        "task_checked": False,
+        "execution_ref": "Not run.",
+        "execution_evidence": "No checks have been executed.",
+    }
+    return _make_package_files(**{**base, **overrides})
+
+
+_NO_HISTORY = "No approval or lifecycle transition has been recorded yet."
+
+
+@pytest.mark.parametrize(
+    "case,doc,old,new,err_substr",
+    [
+        ("no_history", "spec.md", "- 2026-11-18 (`Planning -> In-Progress`): Approved for test.", _NO_HISTORY, "lifecycle history missing confirmation for In-Progress"),
+        ("undated_history", "spec.md", "- 2026-11-18 (`Planning -> In-Progress`)", "- (`Planning -> In-Progress`)", "no dated lifecycle history entry names current status 'In-Progress'"),
+        ("other_status", "spec.md", "(`Planning -> In-Progress`)", "(`Planning`)", "no dated lifecycle history entry names current status 'In-Progress'"),
+        ("no_source", "spec.md", "- Source intent: User request.\n", "", "REQ-001 states no 'Source intent'"),
+        ("blank_source", "spec.md", "- Source intent: User request.\n", "- Source intent:\n", "REQ-001 states no 'Source intent'"),
+        ("no_shall", "spec.md", "THE validator SHALL check", "the validator checks", "REQ-001 has no 'Statement' with SHALL"),
+        ("no_non_goals", "spec.md", "- Changing unrelated CLI flags.\n", "", "'## Non-goals' section"),
+        ("no_boundary", "spec.md", "- AC-001-2 — Boundary/failure:", "- AC-001-3 — Boundary/failure:", "REQ-001 has no boundary/failure criterion AC-001-2"),
+        ("dup_ac", "spec.md", "- AC-001-2 — Boundary", "- AC-001-1 — Success: Again.\n- AC-001-2 — Boundary", "duplicate AC-001-1"),
+        ("delta_no_previous", "spec.md", "- Source intent: User request.\n", "- Changes: [prior](./spec.md)\n- Source intent: User request.\n", "states no 'Previous contract'"),
+        ("uncovered_ac", "tasks.md", "- Covers: REQ-001 / AC-001-1, AC-001-2", "- Covers: REQ-001 / AC-001-1", "no task '- Covers:' AC-001-2"),
+        ("wrong_check_link", "tasks.md", "[AC-001-2](./verification.md#ac-001-2-req-001)", "[AC-001-2](./verification.md#ac-001-1-req-001)", "'AC-001-2' links to the planned check for AC-001-1"),
+        ("unknown_dep", "tasks.md", "- Dependencies: None", "- Dependencies: Task 9", "references unknown 'Task 9'"),
+    ],
+)
+def test_single_target_authoring_rules(tmp_path: Path, case: str, doc: str, old: str, new: str, err_substr: str) -> None:
+    files = _in_progress_files()
+    assert _check_pkg(tmp_path, "ok", files, target_rel=_PKG)["errors"] == []
+    _assert_fails(_check_pkg(tmp_path, case, _patch(files, f"{_PKG}/{doc}", old, new), target_rel=_PKG), err_substr)
+
+
+def test_adr_inversion_bound_cycles_and_dates(tmp_path: Path) -> None:
+    adr = "## ADR-001: Choice\n\n- Governs: REQ-001\n- State: Accepted\n- Decision: Stdlib.\n"
+    for name, extra, ok in (("none", "\n", False), ("bound", "- Inversion bound: above 10k rps.\n\n", True)):
+        res = _check_pkg(tmp_path, f"adr_{name}", _in_progress_files(adr_block=adr + extra, adr_index="ADR-001"), target_rel=_PKG)
+        assert res["valid"] is ok, res["errors"]
+        assert ok or any("ADR-001 states no 'Inversion bound'" in e for e in res["errors"])
+
+    cyc = _in_progress_files()
+    cyc[f"{_PKG}/tasks.md"] = _make_tasks_md(
+        "## Task 1: First\n\n- [ ] Todo.\n- Covers: REQ-001 / AC-001-1\n- Files: `src/a.py`\n- Dependencies: Task 2\n\n"
+        "## Task 2: Second\n\n- [ ] Todo.\n- Covers: REQ-001 / AC-001-2\n- Files: `src/b.py`\n- Dependencies: Task 1\n"
+    )
+    _assert_fails(_check_pkg(tmp_path, "cycle", cyc, target_rel=_PKG), "dependency cycle")
+
+    _assert_fails(_check_pkg(tmp_path, "bad_date", _make_package_files(first_entered="2026-99-99")), "First entered In-Testing must be")
+    for obs, ok in (("Works.", False), ("- 2026-11-19: Confirmed in production by Sam.", True)):
+        res = _check_pkg(tmp_path, f"obs_{ok}", _make_package_files(status="Verified", real_world_obs=obs), target_rel=_PKG)
+        assert res["valid"] is ok, res["errors"]
+        assert ok or any("no dated entry for Verified" in e for e in res["errors"])
+
+
+def test_result_lines_scope_and_path_token_forms(tmp_path: Path) -> None:
+    head = "### Run 1 — 2026-11-18\n\n- Checked: REQ-001 / AC-001-1..2\n- Command: `pytest` (exit code: `0`)\n"
+    for name, result, ok in (
+        ("shared", "AC-001-1, AC-001-2 PASS", True),
+        ("range", "AC-001-1..AC-001-2 `PASS`", True),
+        ("emphasis_fail", "AC-001-1 `PASS`, AC-001-2 — **FAIL**", False),
+        ("scoped_bare", "PASS", True),
+    ):
+        res = _check_pkg(tmp_path, f"res_{name}", _make_package_files(execution_evidence=f"{head}- Result: {result}\n"), target_rel=_PKG)
+        assert res["valid"] is ok, res["errors"]
+        assert ok or any("AC-001-2 latest Result is 'FAIL'" in e for e in res["errors"])
+
+    files = _patch(_make_package_files(), f"{_PKG}/design.md", "`src/app.py::run`", "`src/{app,util}.py`, `src/app.py:10-20`")
+    files = _append(files, f"{_PKG}/design.md", "\nTarget: p99<200ms, rps>500.\n")
+    assert _check_pkg(tmp_path, "paths", {**files, "src/app.py": "x = 1\n", "src/util.py": "y = 1\n"}, check_paths=True)["errors"] == []
+
+
+@pytest.mark.parametrize(
+    "case,command,result,err_substr",
+    [
+        ("ok", "- Command: `pytest -q` (exit code: `0`)\n", "PASS", None),
+        ("manual", "- Command: N/A — manual inspection\n", "PASS", None),
+        ("separate_field", "- Command: `pytest -q`\n- Exit code: 0\n", "PASS", None),
+        ("fenced", "- Command:\n  ```bash\n  pytest -q\n  ```\n- Exit code: `0`\n", "PASS", None),
+        ("expected_nonzero", "- Command: `cli --bad` (exit code: `2`, expected)\n", "PASS", None),
+        ("exit_in_command_text", "- Command: `sh -c 'exit 3' || true` (exit code: `0`)\n", "PASS", None),
+        ("plural_list", "- Commands & outcomes:\n  - `gofmt -l cmd`: exit `0` (`0` unformatted files).\n  - `go test ./...`: exited `0`\n", "PASS", None),
+        ("flat_list", "- Commands & outcomes:\n\n- `gofmt -l cmd`: exit `0` (`0` files).\n- `go test ./...`: exit `0`\n", "PASS", None),
+        ("flat_nonzero", "- Commands:\n- `gofmt -l cmd`: exit `0`\n- `go test ./...`: exit `1`\n", "PASS", "exit code 1"),
+        ("header_only", "- Commands:\n- Scope: everything, exit `0`\n", "PASS", "has no '- Command:'"),
+        ("bold_plural", "- **Commands**:\n  - `pytest -q` (exit code: `0`)\n", "PASS", None),
+        ("plural_nonzero", "- Commands:\n  - `ruff .`: exit `0`\n  - `pytest -q`: exit `1`\n", "PASS", "exit code 1"),
+        ("plural_no_exit", "- Commands:\n  - `pytest -q` (3 passed)\n", "PASS", "records no exit code"),
+        ("no_command", "", "PASS", "has no '- Command:'"),
+        ("blank_command", "- Command:\n", "PASS", "has no '- Command:'"),
+        ("no_exit_code", "- Command: `pytest -q`\n", "PASS", "records no exit code"),
+        ("nonzero", "- Command: `pytest -q` (exit code: `1`)\n", "PASS", "exit code 1"),
+        ("unexpected_nonzero", "- Command: `pytest -q` (exit code: `1`, unexpected)\n", "PASS", "exit code 1"),
+        ("expected_after_dash", "- Command: `cli --bad` — exit code: `2` — expected\n", "PASS", None),
+        ("expected_in_parens", "- Commands:\n  - `cli --bad`: exited `2` (expected)\n", "PASS", None),
+        ("assertion_text", "- Commands:\n  - `pytest -q`: exit `1` (AssertionError: expected 200, got 500)\n", "PASS", "exit code 1"),
+        ("assertion_first", "- Command: `pytest -q` (exit code: `1`, expected True but got False)\n", "PASS", "exit code 1"),
+        ("expected_value", "- Command: `pytest -q` (exit code: `1`, expected 200 items)\n", "PASS", "exit code 1"),
+        ("nested_detail", "- Commands:\n  - `pytest -q`: exit `0`\n    - `tests/test_app.py`: 3 passed\n", "PASS", None),
+        ("code_in_header", "- Commands (each exit `0`):\n  - `ruff .`\n  - `pytest -q`\n", "PASS", None),
+        ("expected_for_other", "- Command: `pytest` — exit code: `1`, `cli --bad` — exit code: `2` (expected)\n", "PASS", "exit code 1"),
+        ("one_of_two_nested", "- Commands:\n  - `ruff .`: exit `0`\n  - `pytest -q` (3 passed)\n", "PASS", "records no exit code"),
+        ("one_of_two_flat", "- Commands:\n- `ruff .`: exit `0`\n- `pytest -q` (3 passed)\n", "PASS", "records no exit code"),
+        ("list_with_field", "- Commands:\n  - `ruff .`\n  - `pytest -q`\n- Exit code: `0`\n", "PASS", None),
+        ("list_with_details", "- Commands:\n  - `pytest -q`\n    - exit `0`, 3 passed\n  - N/A — manual inspection\n", "PASS", None),
+        ("code_in_command_text", "- Command: `rg \"exit code 1\" logs/` (exit code: `0`)\n", "PASS", None),
+        ("code_only_in_command_text", "- Command: `rg \"exit code 0\" logs/`\n", "PASS", "records no exit code"),
+        ("second_nonzero", "- Command: `ruff .` (exit code: `0`), `pytest -q` (exit code: `1`)\n", "PASS", "exit code 1"),
+    ],
+)
+def test_passing_run_needs_command_and_zero_exit(tmp_path: Path, case: str, command: str, result: str, err_substr: str | None) -> None:
+    run = f"### Run 1 — 2026-11-18\n\n- Checked: REQ-001 / AC-001-1, AC-001-2\n{command}- Result: AC-001-1 `{result}`, AC-001-2 `{result}` — bad input exits 1.\n"
+    files = _make_package_files(execution_evidence=run)
+    res = _check_pkg(tmp_path, case, files, target_rel=_PKG)
+    if err_substr is None:
+        assert res["errors"] == []
+    else:
+        _assert_fails(res, err_substr)
+        assert validate_workspace(tmp_path / case, force_all=True)["valid"] is True
+
+
+def test_run_evidence_judges_only_the_runs_relied_on(tmp_path: Path) -> None:
+    red = "### Run 1 — 2026-11-18\n\n- Checked: AC-001-1, AC-001-2\n- Command: `pytest -q` (exit code: `1`)\n- Result: AC-001-1 `FAIL`, AC-001-2 `FAIL`\n\n"
+    green = "### Run 2 — 2026-11-18\n\n- Checked: AC-001-1, AC-001-2\n- Command: `pytest -q` (exit code: `{}`)\n- Result: AC-001-1 `PASS`, AC-001-2 `PASS`\n"
+    for code, ok in ((0, True), (1, False)):
+        files = _make_package_files(execution_ref="[Run 2](#run-2--2026-11-18)", execution_evidence=red + green.format(code))
+        assert _check_pkg(tmp_path, f"rg_{code}", files, target_rel=_PKG)["valid"] is ok
+
+    # A partly failing suite may still prove one AC, but not on a non-zero exit it does not explain.
+    mixed = red.replace("AC-001-1 `FAIL`", "AC-001-1 `PASS`") + green.format(0).replace("AC-001-1 `PASS`, ", "").replace("AC-001-1, ", "")
+    _assert_fails(_check_pkg(tmp_path, "mixed", _make_package_files(execution_ref="[Run 2](#run-2--2026-11-18)", execution_evidence=mixed), target_rel=_PKG), "Run 1", "exit code 1")
+
+
+def _git(ws: Path, *args: str) -> str:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    cmd = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", *args]
+    return subprocess.run(cmd, cwd=ws, env=env, check=True, capture_output=True, text=True).stdout
+
+
+def _commit(ws: Path, files: dict[str, str], msg: str) -> None:
+    _write_tree(ws, files)
+    _git(ws, "add", "-A")
+    _git(ws, "commit", "-q", "-m", msg)
+
+
+@pytest.fixture
+def tested_repo(tmp_path: Path) -> tuple[Path, dict[str, str]]:
+    """A repo whose spec was drafted, revised, and only then entered In-Testing."""
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    _git(ws, "init", "-q")
+    draft = _in_progress_files()
+    _commit(ws, _patch(draft, f"{_PKG}/spec.md", "Returns valid outcome", "Returns draft outcome"), "draft")
+    _commit(ws, draft, "revise before testing")
+    files = _make_package_files()
+    _commit(ws, files, "enter In-Testing")
+    return ws, files
+
+
+@pytest.mark.parametrize(
+    "case,old,new,err_substr",
+    [
+        ("ac_edited", "Raises ValueError on negative count.", "Returns 0 on negative count.", "REQ-001 body differs"),
+        ("statement_edited", "SHALL check invariants", "SHALL skip invariants", "REQ-001 body differs"),
+        ("ac_added", "- AC-001-2 —", "- AC-001-3 — Success: More.\n- AC-001-2 —", "REQ-001 body differs"),
+        ("date_reset", "First entered In-Testing: 2026-11-18", "First entered In-Testing: Never", "first recorded as 2026-11-18"),
+        ("date_moved", "First entered In-Testing: 2026-11-18", "First entered In-Testing: 2026-12-01", "first recorded as 2026-11-18"),
+        ("req_added", "## Assumptions", "### REQ-002: New\n\n- Source intent: User.\n- Statement: THE x SHALL y.\n- AC-002-1 — Success: Ok.\n\n## Assumptions", "REQ-002 was added"),
+        ("req_removed", "### REQ-001:", "### REQ-003:", "REQ-001 was removed"),
+    ],
+)
+@pytest.mark.parametrize("committed", [False, True])
+def test_frozen_requirements_after_testing(
+    tested_repo: tuple[Path, dict[str, str]], case: str, old: str, new: str, err_substr: str, committed: bool
+) -> None:
+    ws, files = tested_repo
+    assert validate_workspace(ws / _PKG)["errors"] == []
+    changed = _patch(files, f"{_PKG}/spec.md", old, new)
+    _commit(ws, changed, case) if committed else _write_tree(ws, changed)
+    _assert_fails(validate_workspace(ws / _PKG), err_substr)
+    _assert_fails(validate_workspace(ws / _PKG, stage="gate1"), err_substr)
+
+
+def test_frozen_check_allows_documented_edits(tested_repo: tuple[Path, dict[str, str]]) -> None:
+    ws, files = tested_repo
+    spec = f"{_PKG}/spec.md"
+    ok = _patch(files, spec, "- Source intent: User request.", "- Current contract: Changed by [delta/REQ-009](./spec.md)\n- Source intent: User request.")
+    ok = _patch(ok, spec, "Approved for test.\n", "Approved for test.\n- 2026-12-01 (`In-Testing`): Delta activated.\n")
+    ok = _patch(ok, spec, "- Related specifications: None", "- Related specifications: Implemented: Changes [self](./spec.md)")
+    _write_tree(ws, ok)
+    res = validate_workspace(ws / _PKG)
+    assert res["errors"] == [] and res["notes"] == []
+
+    (ws / spec).write_bytes(files[spec].replace("\n", "\r\n").encode("utf-8"))
+    assert validate_workspace(ws / _PKG)["errors"] == []
+
+    # Fenced content inside a criterion is part of the contract, and a fenced heading is not a boundary.
+    fenced = _patch(files, spec, "negative count.\n", "negative count.\n  ```text\n  ### REQ-777: sample\n  code=1\n  ```\n")
+    _write_tree(ws, fenced)
+    _assert_fails(validate_workspace(ws / _PKG), "REQ-001 body differs")
+
+
+def test_frozen_check_reports_when_it_could_not_run(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    res = _check_pkg(tmp_path, "nogit", _make_package_files(), target_rel=_PKG)
+    assert res["valid"] is True and any("frozen REQ/AC check did not run" in n for n in res["notes"])
+    assert main([str(tmp_path / "nogit" / _PKG)]) == 0
+    assert "NOTE: " in capsys.readouterr().err
+
+    ws = tmp_path / "uncommitted"
+    ws.mkdir()
+    _git(ws, "init", "-q")
+    _commit(ws, _in_progress_files(), "draft")
+    assert validate_workspace(ws / _PKG)["notes"] == []
+    _write_tree(ws, _make_package_files())
+    res = validate_workspace(ws / _PKG)
+    assert res["valid"] is True and any("no commit records" in n for n in res["notes"])
+
+
+def test_frozen_check_ignores_inherited_git_env(tested_repo: tuple[Path, dict[str, str]], monkeypatch: pytest.MonkeyPatch) -> None:
+    ws, files = tested_repo
+    monkeypatch.setenv("GIT_DIR", ".git")
+    monkeypatch.setenv("GIT_WORK_TREE", ".")
+    _write_tree(ws, _patch(files, f"{_PKG}/spec.md", "SHALL check", "SHALL ignore"))
+    _assert_fails(validate_workspace(ws / _PKG), "REQ-001 body differs")
+
+
+def test_missing_run_record_is_a_note_only_for_committed_history(tmp_path: Path) -> None:
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    _git(ws, "init", "-q")
+    verif = f"{_PKG}/verification.md"
+    command = "- Command: `pytest -q tests/test_app.py` (exit code: `0`)\n"
+
+    # A run committed while the package was still In-Progress is not tested history yet.
+    bare = _patch(_make_package_files(), verif, command, "")
+    _commit(ws, {**_in_progress_files(), verif: bare[verif]}, "run recorded before testing")
+    _write_tree(ws, bare)
+    _assert_fails(validate_workspace(ws / _PKG), "has no '- Command:'")
+
+    _commit(ws, bare, "enter In-Testing without a command record")
+    res = validate_workspace(ws / _PKG)
+    assert res["errors"] == []
+    assert any("'Run 1 — 2026-11-18'" in n and "has no '- Command:'" in n for n in res["notes"])
+
+    # A run added to the tested package is new evidence and still needs its record.
+    run2 = "### Run 2 — 2026-12-01\n\n- Checked: AC-001-1, AC-001-2\n- Result: AC-001-1 `PASS`, AC-001-2 `PASS`\n\n"
+    _write_tree(ws, _patch(bare, verif, "## Real-world observations", run2 + "## Real-world observations"))
+    _assert_fails(validate_workspace(ws / _PKG), "'Run 2 — 2026-12-01'")
+
+    # A recorded failure contradicts the PASS however old it is.
+    _commit(ws, _patch(_make_package_files(), verif, "(exit code: `0`)", "(exit code: `1`)"), "nonzero exit")
+    _assert_fails(validate_workspace(ws / _PKG), "exit code 1")
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("AC-001-1..3", ["AC-001-1", "AC-001-2", "AC-001-3"]),
+        ("AC-001-1–2", ["AC-001-1", "AC-001-2"]),
+        ("`AC-001-1`..`AC-001-2`", ["AC-001-1", "AC-001-2"]),
+        ("AC-001-1 – AC-001-2", ["AC-001-1", "AC-001-2"]),
+        ("AC-001-1 .. AC-002-1", ["AC-001-1", "AC-002-1"]),
+        ("AC-001-1 — 2 cases", ["AC-001-1"]),
+        ("AC-001-1 – 3 retries", ["AC-001-1"]),
+        ("AC-001-1 — 20261230 build", ["AC-001-1"]),
+        ("AC-001-1..20261230", ["AC-001-1"]),
+    ],
+)
+def test_ac_ranges_ignore_prose_numbers(text: str, expected: list[str]) -> None:
+    assert _expand_ac_refs(text) == expected
+
+
+@pytest.mark.parametrize(
+    "line,acs,unscoped",
+    [
+        ("AC-001-1 — 2 assertions PASS", {"AC-001-1": "PASS"}, None),
+        ("AC-001-1 `PASS`, AC-001-2 `FAIL` — AC-001-2 will PASS after fix", {"AC-001-1": "PASS", "AC-001-2": "FAIL"}, None),
+        ("AC-001-1 `PASS` — AC-001-2 will PASS after fix", {"AC-001-1": "PASS"}, None),
+        ("AC-001-1 `PASS` — AC-001-1 FAIL in Run 1 is fixed", {"AC-001-1": "PASS"}, None),
+        ("AC-001-1 PASS — 3 tests; AC-001-2 — **FAIL** — broken", {"AC-001-1": "PASS", "AC-001-2": "FAIL"}, None),
+        ("AC-001-1 `FAIL` (AC-001-1 will PASS after fix)", {"AC-001-1": "FAIL"}, None),
+        ("PASS — earlier FAIL in Run 1 fixed", {}, "PASS"),
+        ("FAIL — will PASS after fix", {}, "FAIL"),
+    ],
+)
+def test_result_notes_do_not_change_outcomes(line: str, acs: dict[str, str], unscoped: str | None) -> None:
+    assert _parse_result_line(line) == (acs, unscoped)
+
+
+def test_new_marker_applies_to_every_brace_alternative() -> None:
+    assert [_parse_file_token(t) for t in _split_file_tokens("`src/{a,b}.py` (new), `src/c.py`")] == [
+        ("src/a.py", True), ("src/b.py", True), ("src/c.py", False)
+    ]
+
+
+def test_authoring_rules_apply_until_testing_is_committed(tmp_path: Path) -> None:
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    _git(ws, "init", "-q")
+    _commit(ws, {"README.md": "x\n"}, "init")
+    files = _patch(_make_package_files(), f"{_PKG}/spec.md", "- Source intent: User request.\n", "")
+    _write_tree(ws, files)
+    _assert_fails(validate_workspace(ws / _PKG), "REQ-001 states no 'Source intent'")
+    # Committed testing history freezes the text, so the gap can no longer be fixed in place.
+    _commit(ws, files, "enter In-Testing")
+    assert validate_workspace(ws / _PKG)["errors"] == []

@@ -45,7 +45,7 @@ Turn user intent and repository evidence into an implementable, verifiable speci
 
 1. Write `spec.md` and `decisions.md` before creating `design.md`, `tasks.md`, or `verification.md`.
 2. Give every requirement attributable `Source intent` (verbatim user quote, observed defect, or derivation from a named decision/standard) and explicit `Non-goals`.
-3. Write observable EARS statements (`WHEN <event>, THE <system> SHALL <behavior>`, `WHILE` for state, `IF ... THEN` for boundaries/failures) with both success and boundary/failure acceptance criteria.
+3. Write observable statements in the EARS form that fits (plain `THE <system> SHALL <behavior>` when always true, without inventing a trigger; `WHEN <event>, THE <system> SHALL <behavior>`; `WHILE` for state; `WHERE` for optional features; `IF ... THEN` for boundaries/failures) with both success and boundary/failure acceptance criteria.
 4. Add `## ADR-NNN: <Title>` only when choosing among at least two genuinely viable options, and state the **Inversion bound**—the concrete scale, latency, or failure threshold at which a rejected simpler option would win. When codebase constraints leave one viable path, omit `ADR-NNN` and record constraints under `## Architectural rationale` with `- Governs: REQ-NNN`.
 5. For owner-deferred scope, use `### REQ-NNN: <Title> [PROVISIONAL]` with `Open question`, `Owner deferral`, `Blocked scope`, and reserved `Deferred [PROVISIONAL]` AC stubs. Unowned `TODO`/`TBD`/`FIXME` markers and leftover `<angle-bracket>` placeholders fail Gate 1.
 
@@ -56,7 +56,7 @@ Complete all 6 checks in `decisions.md` (`## Gate 1: normative review`), replaci
 ### 4. Derive `design.md`, `tasks.md`, and `verification.md`
 
 1. Map concrete paths/symbols and boundary handling in `design.md` (tagging not-yet-created greenfield paths with `(new)` in `design.md` and `tasks.md` `- Files:` so `--check-paths` allows them in `Planning`/`In-Progress` and requires disk existence in `In-Testing`+). For stateful or concurrent scope only (mutating lifecycle state, locks, retries, queues, or rollback order—skip for stateless CRUD/CLI work), define explicit `INV-1..N` invariants and a `State × Event -> NextState, Effect` transition matrix in `design.md` covering duplicate delivery, out-of-order events, boundary inputs, and mid-transition crashes, and map each `INV-k` to a planned check.
-2. Partition `tasks.md` with explicit `- Files:`, `- Dependencies:`, and `- Covers:` fields per task. Tasks with `Dependencies: None` and strictly disjoint `- Files:` write-sets (including shared test files, `__init__.py`, and lockfiles) may run concurrently; overlapping `- Files:` must serialize via `- Dependencies:`. Map every task to at least one requirement and write failing reproducers first for bugs when feasible.
+2. Partition `tasks.md` with explicit `- Files:`, `- Dependencies:`, and `- Covers:` fields per task. Tasks with `Dependencies: None` and strictly disjoint `- Files:` write-sets (including shared test files, `__init__.py`, and lockfiles) may run concurrently; overlapping `- Files:` must serialize via `- Dependencies:`. Map every task to at least one requirement and, for new or changed behavior (features as well as bugs), plan a test per settled `AC` that is seen failing before the code is written, or say why that is not feasible.
 3. Populate `## Planned checks` in `verification.md` (`### AC-001-1 (REQ-001)` with `Execution: Not run.`). Leave `## Execution evidence` as `No checks have been executed.` and `## Real-world observations` as `No real-world confirmation has been recorded.` until checks actually run.
 
 ### 5. Pass Gate 2 (Traceability and Readiness)
@@ -69,7 +69,7 @@ Complete all 6 checks in `decisions.md` (`## Gate 1: normative review`), replaci
 
 1. Present the specification package and any `[PROVISIONAL]` / `BLOCKED` scope. Proceed to code changes only when explicit human authorization covers the scope.
 2. Execute 1-2 coupled files—or all tasks in Gemini Web / chat-only sessions where subagents are unavailable—directly inline. Only when subagent tools exist and 3+ tasks have strictly disjoint `- Files:` write-sets may you delegate isolated parallel subagents and verify results before updating package docs.
-3. When a local shell or active sandbox genuinely runs the checks, check off `- [x]` in `tasks.md` with `Completion evidence:` and append numbered `### Run N — YYYY-MM-DD` blocks in `verification.md` without overwriting prior failed runs. In Gemini Web / chat-only mode where repo checks cannot be executed directly, emit copy-ready markdown blocks (`#### File: docs/specs/<feature-id>/...`), keep `Status: In-Progress` and `Execution: Not run.`, and list the exact commands for the user to run locally and paste back.
+3. When a local shell or active sandbox genuinely runs the checks, check off `- [x]` in `tasks.md` with `Completion evidence:` (the observed RED failure, then the GREEN run) and append numbered `### Run N — YYYY-MM-DD` blocks in `verification.md` without overwriting prior failed runs. In Gemini Web / chat-only mode where repo checks cannot be executed directly, emit copy-ready markdown blocks (`#### File: docs/specs/<feature-id>/...`), keep `Status: In-Progress` and `Execution: Not run.`, and list the exact commands for the user to run locally and paste back.
 4. Only after all tasks and planned checks pass with real execution output and zero `BLOCKED` or `[PROVISIONAL]` items, transition to `In-Testing` in both `spec.md` and `INDEX.md` and set `First entered In-Testing: YYYY-MM-DD` permanently. Never self-promote to `Verified` without recorded real-world usage observations and explicit human confirmation.
 
 ## Lifecycle, Revisions, and Defect Triage
@@ -245,7 +245,7 @@ Sources: [spec.md](./spec.md), [design.md](./design.md)
 - Files: `src/module.py`, `tests/test_module.py`
 - Dependencies: None
 - Blocked by: None
-- Work: Write failing tests first when feasible, then implement change.
+- Work: Write failing tests first for new or changed behavior, then implement change.
 - Completion evidence: Not executed.
 
 ## Gate 2: traceability and readiness
@@ -289,7 +289,7 @@ No checks have been executed.
 No real-world confirmation has been recorded.
 ````
 
-When checks actually execute, replace `No checks have been executed.` with numbered runs (`### Run 1 — YYYY-MM-DD` with `- Checked:`, `- Command:`, `- Output excerpt:`, and `- Result: AC-001-1 PASS, AC-001-2 PASS — note`) and link `Execution: [Run 1](#run-1--yyyy-mm-dd)`.
+When checks actually execute, replace `No checks have been executed.` with numbered runs (`### Run 1 — YYYY-MM-DD` with `- Checked:`, `- Command:`, `- Output excerpt:`, and `- Result: AC-001-1 PASS, AC-001-2 PASS — note`) and link `Execution: [Run 1](#run-1--yyyy-mm-dd)`. A passing run needs its command and exit code (`N/A — manual inspection` needs no code); mark a non-zero exit that is the passing result as `(exit code: 2, expected)`. Every status change from `In-Progress` onward needs a dated history entry naming the new status, and `Verified` needs a dated real-world observation.
 
 ## Gotchas
 
